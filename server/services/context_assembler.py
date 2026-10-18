@@ -303,10 +303,20 @@ class ContextAssembler:
                     session_key, kind="flight"):
                 lines.append(f"- bg turn {run['id'][:8]} (running {_age(run['started_at'])}): "
                              f"{run['summary']}")
-            for sub in await SubagentRepository(self.db).list_for_parent(
-                    session_key, status="running", limit=5):
-                lines.append(f"- subagent {sub['id'][:8]} (running {_age(sub['created_at'])}): "
-                             f"{sub['task_preview']}")
+            subs = SubagentRepository(self.db)
+            for sub in await subs.list_for_parent(session_key, status="running", limit=5):
+                line = (f"- subagent {sub['id'][:8]} (running {_age(sub['created_at'])}): "
+                        f"{sub['task_preview']}")
+                progress = str(sub.get("result_preview") or "")
+                if sub.get("agent_type") == "coder" and progress.startswith("[progress]"):
+                    line += f" — latest: {progress[len('[progress]'):].strip()}"
+                lines.append(line)
+            for sub in await subs.coders_awaiting_parent(session_key):
+                question = str(sub["result"])[len("[waiting for your answer"):].lstrip(" —").strip()
+                lines.append(
+                    f"- coder {sub['id'][:8]} is PAUSED waiting for your answer: "
+                    f"{question[:300]} → reply with "
+                    f"message_subagent(subagent_id=\"{sub['id'][:8]}\", message=…)")
         except Exception:
             logger.warning("background block failed for %s", session_key, exc_info=True)
             return ""

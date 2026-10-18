@@ -35,10 +35,11 @@ def make_subagent_tools(ctx: AppContext, session_key: str, *, is_trusted: bool =
     @tool
     async def create_subagent(
         task: str,
-        agent_type: str = "claude",
+        agent_type: str = "",
         contact_id: str | None = None,
         modality: str = "phone",
         goal_parent_id: str = "",
+        signoff: str = "none",
     ) -> str:
         """Spawn a subagent to work on a task asynchronously. Returns subagent_id immediately.
 
@@ -52,6 +53,7 @@ def make_subagent_tools(ctx: AppContext, session_key: str, *, is_trusted: bool =
         agent_type:
         - 'claude' (default): Claude Code CLI in the workspace — files + bash
           only. For code, scripts, builds, file processing.
+        <<CODER>>
         (For background shell commands use run_bg_process — that is process
         supervision, not a subagent: no model, no judgment, just a command
         whose completion wakes this conversation.)
@@ -108,8 +110,37 @@ def make_subagent_tools(ctx: AppContext, session_key: str, *, is_trusted: bool =
             goal_parent_id=goal_parent_id or None,
             contact_id=contact_id,
             modality=modality,
+            signoff=signoff,
         )
         return json.dumps(result)
+
+    # The native coder is advertised only once it's the routed default
+    # (BOB_CODER_DEFAULT) or explicitly (BOB_CODER_ADVERTISE) — before the
+    # parity eval, live Bob keeps reaching for Claude.
+    import os as _os
+    coder_cfg = ctx.settings.coder
+    advertise = coder_cfg.enabled and (coder_cfg.default_route or _os.getenv(
+        "BOB_CODER_ADVERTISE", "off").strip().lower() in ("1", "on", "true", "yes"))
+    coder_text = (
+        "- 'coder': your own coding agent in the workspace (files, bash, tests). "
+        "It works in one long resumable run, can ask you questions mid-task "
+        "(you're woken; answer with message_subagent) and you can steer it "
+        "with message_subagent while it runs. Prefer it for code, scripts, "
+        "builds and file processing. signoff: 'none' (default, quick work), "
+        "'plan' (it shows you its plan before changing files — use for skill "
+        "or code rewrites), 'plan+irreversible' (also asks before anything "
+        "irreversible or paid)."
+        if advertise else "")
+    desc = create_subagent.description.replace("<<CODER>>", coder_text)
+    if advertise and coder_cfg.default_route:
+        # The coder is the default worker: say so, and demote Claude to fallback.
+        desc = desc.replace(
+            "- 'claude' (default): Claude Code CLI in the workspace — files + bash\n"
+            "  only. For code, scripts, builds, file processing.",
+            "- 'claude': Claude Code CLI — the fallback; use only if the coder\n"
+            "  is unavailable or fails.").replace(
+            "- 'coder': your own coding agent", "- 'coder' (default — omit agent_type): your own coding agent")
+    create_subagent.description = desc.replace("\n\n\n", "\n\n")
 
     @tool
     async def run_bg_process(command: str, name: str = "", description: str = "",

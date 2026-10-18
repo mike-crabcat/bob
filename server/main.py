@@ -165,6 +165,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except Exception:
             logger.debug("Subagent cleanup skipped (table may not exist yet)")
 
+        # Coders resume from their checkpoint instead of failing (cleanup
+        # above skips them). Deferred so the rest of startup finishes first.
+        async def _resume_coders_later() -> None:
+            await asyncio.sleep(15)
+            from server.services.coder.runner import resume_coders
+            n = await resume_coders(app_ctx)
+            if n:
+                logger.info("Resumed %d coder run(s) after restart", n)
+        app.state.coder_resume_task = asyncio.create_task(_resume_coders_later())
+
         # Backburner restart recovery (docs/backburner-plan.md): detached
         # tasks died with the process (rows failed above); settle their
         # still-active goals so they stop riding every prompt, waking each

@@ -56,7 +56,8 @@ class SubagentRepository:
     async def list_for_parent(
         self, parent_session_key: str, *, status: str = "", limit: int = 20,
     ) -> list[dict[str, Any]]:
-        query = ("SELECT id, status, substr(task, 1, 100) as task_preview, cost_usd, created_at "
+        query = ("SELECT id, status, agent_type, substr(task, 1, 100) as task_preview, "
+                 "substr(result, 1, 300) as result_preview, cost_usd, created_at "
                  "FROM subagents WHERE parent_session_key = ?")
         params: list[Any] = [parent_session_key]
         if status:
@@ -65,6 +66,18 @@ class SubagentRepository:
         query += " ORDER BY created_at DESC LIMIT ?"
         params.append(limit)
         rows = await self.db.fetch_all(query, tuple(params))
+        return [dict(r) for r in rows] if rows else []
+
+    async def coders_awaiting_parent(self, parent_session_key: str) -> list[dict[str, Any]]:
+        """Coders parked on ask_bob for this parent (their result carries the
+        question while parked) — the Work block shows them so Bob answers."""
+        rows = await self.db.fetch_all(
+            """SELECT id, result, created_at FROM subagents
+               WHERE parent_session_key = ? AND agent_type = 'coder'
+                 AND status = 'waiting_for_parent'
+                 AND result LIKE '[waiting for your answer%'
+               ORDER BY updated_at DESC LIMIT 5""",
+            (parent_session_key,))
         return [dict(r) for r in rows] if rows else []
 
     async def list_inflight_for_parent(
@@ -120,6 +133,14 @@ class SubagentRepository:
                 "UPDATE subagents SET status = ?, updated_at = ? WHERE id = ?",
                 (status, now_iso, subagent_id))
 
+    async def set_progress(self, subagent_id: str, text: str, now_iso: str) -> None:
+        """A running coder's latest progress line — shown by check_subagent
+        and the parent's Work block; overwritten by the final result."""
+        await self.db.execute(
+            "UPDATE subagents SET result = ?, updated_at = ? WHERE id = ? "
+            "AND status IN ('created', 'running', 'waiting_for_parent')",
+            (text, now_iso, subagent_id))
+
     async def store_result(
         self,
         subagent_id: str,
@@ -162,7 +183,8 @@ class SubagentRepository:
 
     async def fail_stale(self, now_iso: str) -> int:
         """Fail created/running subagents on restart (their asyncio tasks
-        died with the process). Voice subagents are excluded from that
+        died with the process). Coders are excluded — they resume from their
+        checkpoint (services/coder/runner.py). Voice subagents are excluded from that
         immediate sweep — they legitimately stay 'running' while the phone
         rings — but age horizons reap what the sweep can never catch: a
         voice call that never reported an outcome (leaked row), and
@@ -171,7 +193,8 @@ class SubagentRepository:
         # Restart sweep: non-voice tasks died with the process.
         total += await self.db.execute(
             "UPDATE subagents SET status = 'failed', error_message = 'Server restarted', updated_at = ? "
-            "WHERE status IN ('created', 'running') AND agent_type != 'openai_voice'",
+            "WHERE status IN ('created', 'running') "
+            "AND agent_type NOT IN ('openai_voice', 'coder')",
             (now_iso,))
         # A voice call still 'running' after a day reported no outcome.
         total += await self.db.execute(

@@ -49,8 +49,10 @@ async def test_fail_stale_reaps_by_age_horizons(db):
                 updated_at=OLD)      # parent long gone — bookkeeping completed
     await _seed(db, "wfp-fresh", status="waiting_for_parent", agent_type="script",
                 updated_at=FRESH)    # today's image script — kept
-    await _seed(db, "coder-running", status="running", agent_type="coder",
+    await _seed(db, "claude-running", status="running", agent_type="claude",
                 updated_at=FRESH)    # non-voice — restart sweep fails it
+    await _seed(db, "coder-running", status="running", agent_type="coder",
+                updated_at=FRESH)    # native coder — resumes from its checkpoint
 
     count = await repo.fail_stale("2026-08-26T12:41:00+00:00")
 
@@ -59,7 +61,8 @@ async def test_fail_stale_reaps_by_age_horizons(db):
     assert await _status(db, "voice-fresh") == "running"
     assert await _status(db, "wfp-old") == "completed"
     assert await _status(db, "wfp-fresh") == "waiting_for_parent"
-    assert await _status(db, "coder-running") == "failed"
+    assert await _status(db, "claude-running") == "failed"
+    assert await _status(db, "coder-running") == "running"
     row = await db.fetch_one("SELECT result FROM subagents WHERE id = 'wfp-old'")
     assert row["result"] is None  # completion must not manufacture a result
 

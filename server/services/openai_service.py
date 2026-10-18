@@ -809,6 +809,9 @@ class OpenAIService(BaseService):
         on_stream_event: Callable[[str, dict[str, Any]], Awaitable[None]] | None = None,
         handoff_after_seconds: float | None = None,
         handoff_out: dict[str, str] | None = None,
+        should_stop: Callable[[], bool] | None = None,
+        inject_messages: Callable[[], Awaitable[list[dict[str, Any]]]] | None = None,
+        quiet_budget: bool = False,
     ) -> str:
         """Run one agentic turn via the Responses API: the tool loop.
 
@@ -838,6 +841,17 @@ class OpenAIService(BaseService):
         when given, a budget-exhausted turn's forced round writes
         {"reply", "handoff"}; the reply is returned and the brief lands in
         ``handoff_out["brief"]`` for the caller to turn into a goal.
+
+        ``should_stop`` (optional): checked after every tool round; True ends
+        the loop at that boundary and returns "" — a tool can park the run
+        (the coder's ask_bob) without trusting the model to stop.
+        ``inject_messages`` (optional): awaited after every tool round; any
+        messages it returns are appended before the next round — how
+        steering reaches a running loop at the next tool boundary.
+
+        ``quiet_budget``: the caller runs this loop in segments and will
+        continue — no self-wrap nudges, no forced wrap-up round; at the
+        deadline or iteration cap return "" (budget_stats says which).
 
         ``budget_stats`` (optional out-param) gets ``hit_wall_clock`` /
         ``hit_iteration_cap`` set when the respective budget ended the loop —
@@ -927,7 +941,7 @@ class OpenAIService(BaseService):
                         "elapsed=%.1fs dispatch_id=%s session_key=%s",
                         resolved_model, iteration, now - t0, dispatch_id,
                         session_key)
-                if (wrap.enabled and not nudged
+                if (wrap.enabled and not nudged and not quiet_budget
                         and ((nudge_at is not None and now >= nudge_at)
                              or iteration >= max_iterations - wrap.iteration_margin)):
                     messages.append({"role": "system", "content": (
@@ -950,6 +964,8 @@ class OpenAIService(BaseService):
                         now - t0, dispatch_id, session_key)
                     if budget_stats is not None:
                         budget_stats["hit_wall_clock"] = True
+                    if quiet_budget:
+                        return ""
                     if not wrap.enabled:
                         return _LEGACY_TIME_STOP
                     return await self._forced_wrapup(
@@ -1184,17 +1200,36 @@ class OpenAIService(BaseService):
                         fold_dropped += dropped
                         fold_count += 1
 
+                if inject_messages is not None:
+                    try:
+                        extra = await inject_messages()
+                    except Exception:
+                        logger.warning("inject_messages hook failed (dispatch_id=%s)",
+                                       dispatch_id, exc_info=True)
+                        extra = []
+                    if extra:
+                        messages.extend(extra)
+                        logger.info("run_turn: injected %d message(s) at tool boundary "
+                                    "dispatch_id=%s", len(extra), dispatch_id)
+
                 if on_iteration_complete:
                     try:
                         await on_iteration_complete(messages)
                     except Exception:
                         pass
 
+                if should_stop is not None and should_stop():
+                    logger.info("run_turn: stopped at tool boundary by should_stop "
+                                "(iteration=%d dispatch_id=%s)", iteration + 1, dispatch_id)
+                    return ""
+
             logger.warning(
                 "OpenAI tool call hit max iterations: model=%s max=%d",
                 resolved_model, max_iterations)
             if budget_stats is not None:
                 budget_stats["hit_iteration_cap"] = True
+            if quiet_budget:
+                return ""
             if not wrap.enabled:
                 return _LEGACY_ITER_STOP
             return await self._forced_wrapup(

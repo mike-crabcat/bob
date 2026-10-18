@@ -386,6 +386,27 @@ class BackburnerSettings:
 
 
 @dataclass(slots=True)
+class CoderSettings:
+    """The native coding subagent (services/coder, docs/coder-plan.md).
+
+    enabled gates agent_type='coder' (BOB_CODER=off refuses it). A run is
+    one continuous loop executed in invisible segments (segment_iterations
+    tool rounds each) with a checkpoint between; total_* are backstops that
+    end in a wrap-up, never a silent kill. compact_chars: transcript size
+    that triggers compaction into NOTES.md."""
+
+    enabled: bool = True
+    # Luna won the P0/P1 benchmark (coder_bench 2026-10-18: 18/18 vs Claude
+    # Code 16/18 and coder-on-GLM-flash 15/18) at $0.10/$0.50 per M tokens.
+    model: str = "gpt-6-luna"
+    segment_iterations: int = 40
+    total_iterations: int = 600
+    total_seconds: float = 4 * 3600.0
+    compact_chars: int = 320_000
+    default_route: bool = False        # P4: create_subagent defaults to coder
+
+
+@dataclass(slots=True)
 class SelfWrapSettings:
     """Self-wrap nudges for the run_turn loop (openai_service).
 
@@ -657,6 +678,7 @@ class Settings:
     patience: PatienceSettings = field(default_factory=PatienceSettings)
     backburner: BackburnerSettings = field(default_factory=BackburnerSettings)
     self_wrap: SelfWrapSettings = field(default_factory=SelfWrapSettings)
+    coder: CoderSettings = field(default_factory=CoderSettings)
     utility_conversations: UtilityConversationSettings = field(
         default_factory=UtilityConversationSettings)
     tool_loop: ToolLoopSettings = field(default_factory=ToolLoopSettings)
@@ -1010,6 +1032,15 @@ class Settings:
                     os.getenv("BOB_BACKBURNER_MAIN_TURN_BASH_TIMEOUT_S", "90")),
                 sessions=os.getenv("BOB_BACKBURNER_SESSIONS", ""),
                 probe_model=os.getenv("BOB_BACKBURNER_PROBE_MODEL", ""),
+            ),
+            coder=CoderSettings(
+                enabled=_env_bool("BOB_CODER", True),
+                model=os.getenv("BOB_CODER_MODEL", "gpt-6-luna").strip(),
+                segment_iterations=int(os.getenv("BOB_CODER_SEGMENT_ITERATIONS", "40")),
+                total_iterations=int(os.getenv("BOB_CODER_TOTAL_ITERATIONS", "600")),
+                total_seconds=float(os.getenv("BOB_CODER_TOTAL_SECONDS", str(4 * 3600))),
+                compact_chars=int(os.getenv("BOB_CODER_COMPACT_CHARS", "320000")),
+                default_route=_env_bool("BOB_CODER_DEFAULT", False),
             ),
             self_wrap=SelfWrapSettings(
                 enabled=(os.getenv("BOB_SELF_WRAP", "on").strip().lower()

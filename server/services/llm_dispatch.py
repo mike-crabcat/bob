@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import time
+from collections.abc import Awaitable, Callable
 from typing import Any
 from uuid import uuid4
 
@@ -741,6 +742,11 @@ class LLMDispatchService(BaseService):
         reasoning_effort: str | None = None,
         handoff_after_seconds: float | None = None,
         handoff_out: dict[str, str] | None = None,
+        should_stop: Callable[[], bool] | None = None,
+        inject_messages: Callable[[], Awaitable[list[dict[str, Any]]]] | None = None,
+        on_iteration: Callable[[list[dict[str, Any]]], Awaitable[None]] | None = None,
+        quiet_budget: bool = False,
+        model_addendum: bool = True,
     ) -> str:
         """Chat with tool calling. Loops until LLM finishes or max iterations.
 
@@ -751,7 +757,8 @@ class LLMDispatchService(BaseService):
         provider = model_registry.provider_for(resolved_model)
         quota_gate.check(provider)
         service = self._get_service()
-        _apply_model_addendum(messages, resolved_model, self._get_settings())
+        if model_addendum:  # Bob-persona notes; the coder opts out
+            _apply_model_addendum(messages, resolved_model, self._get_settings())
 
         system_prompt, user_message = _extract_from_messages(messages)
 
@@ -797,6 +804,8 @@ class LLMDispatchService(BaseService):
                     messages_json=json.dumps(_sanitize_for_json(msgs)),
                     status="running",
                 )
+                if on_iteration is not None:
+                    await on_iteration(msgs)
 
             stream_cb = self._make_stream_callback(
                 session_key=session_key, call_category=call_category,
@@ -838,6 +847,9 @@ class LLMDispatchService(BaseService):
                 on_stream_event=stream_cb,
                 handoff_after_seconds=handoff_after_seconds,
                 handoff_out=handoff_out,
+                should_stop=should_stop,
+                inject_messages=inject_messages,
+                quiet_budget=quiet_budget,
             )
             elapsed = time.monotonic() - t0
             if trace_writer:

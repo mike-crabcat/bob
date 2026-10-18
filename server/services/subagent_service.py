@@ -47,7 +47,7 @@ Provide clear, concise output describing what you did and what the result is.
 # silently, which is how memory-shaped work landed on a worker that has
 # no memory.
 _CLAUDE_AGENT_TYPE_ALIASES = {
-    "claude", "claude_code", "claude-code", "claudecode", "coder", "code",
+    "claude", "claude_code", "claude-code", "claudecode", "code",
     "coding", "editor", "developer", "dev",
     # Generic worker names the LLM reaches for — historically all ran as
     # Claude and were mostly real Claude jobs (PDF builds, research, test
@@ -55,6 +55,31 @@ _CLAUDE_AGENT_TYPE_ALIASES = {
     "general", "general-purpose", "general_purpose", "research",
     "researcher", "worker", "agent", "subagent",
 }
+
+# The native coding subagent (services/coder, docs/coder-plan.md).
+_CODER_AGENT_TYPE_ALIASES = {"coder", "bob_coder", "native_coder", "native"}
+# Spellings that mean "Claude, specifically" — never rerouted to the coder
+# by BOB_CODER_DEFAULT (the P4 cutover's escape hatch).
+_EXPLICIT_CLAUDE = {"claude", "claude_code", "claude-code", "claudecode"}
+
+
+def resolve_coding_agent(agent_type: str | None, settings: Any) -> str | None:
+    """'coder' | 'claude' for a coding-worker spelling, else None. Generic
+    spellings (code, general, worker…) go to the coder once
+    BOB_CODER_DEFAULT is on; explicit Claude spellings always stay Claude."""
+    raw = (agent_type or "").strip().lower()
+    coder_cfg = getattr(settings, "coder", None)
+    reroute = bool(coder_cfg is not None and coder_cfg.enabled and coder_cfg.default_route)
+    if not raw:                       # omitted → whatever the default worker is
+        return "coder" if reroute else "claude"
+    if raw in _CODER_AGENT_TYPE_ALIASES:
+        return "coder"
+    if raw in _CLAUDE_AGENT_TYPE_ALIASES:
+        if reroute and raw not in _EXPLICIT_CLAUDE:
+            return "coder"
+        return "claude"
+    return None
+
 
 # Where memory/people/history work goes instead (shared by the retired-
 # local refusal, the unknown-type refusal and the brief guard).
@@ -99,17 +124,17 @@ def spawn_refusal(task: str, agent_type: str | None,
         return ("agent_type='local' is retired (2026-10-06): it ran your "
                 "model WITHOUT memory, history or contact tools. "
                 + _SELF_WORK_GUIDANCE)
-    is_claude = raw in _CLAUDE_AGENT_TYPE_ALIASES
+    is_claude = raw in _CLAUDE_AGENT_TYPE_ALIASES or raw in _CODER_AGENT_TYPE_ALIASES
     is_voice = _normalise_voice_agent_type(raw) == "openai_voice"
     if not (is_claude or is_voice or contact_id):
-        return (f"unknown agent_type {agent_type!r}. Use 'claude' (code, "
-                "files, builds) or 'openai_voice' (calls). "
+        return (f"unknown agent_type {agent_type!r}. Use 'coder' or 'claude' "
+                "(code, files, builds) or 'openai_voice' (calls). "
                 + _SELF_WORK_GUIDANCE)
     if is_claude:
         reason = memory_brief_reason(task)
         if reason:
             return (f"NOT SPAWNED: this brief needs your own tools/data "
-                    f"({reason!r}) — a Claude subagent has only files + bash "
+                    f"({reason!r}) — a coding subagent has only files + bash "
                     "in the workspace and cannot read memory, chat history "
                     "or contacts. " + _SELF_WORK_GUIDANCE)
     return None
@@ -139,6 +164,7 @@ class SubagentService(BaseService):
         contact_id: str | None = None,
         modality: str = "phone",
         goal_parent_id: str | None = None,
+        signoff: str = "none",
     ) -> dict[str, Any]:
         # The script type is retired (2026-09-20): its executor moved to the
         # bg machinery — run_bg_process is the same contract with no 900 s
@@ -170,9 +196,13 @@ class SubagentService(BaseService):
         if refusal:
             return {"ok": False, "error": refusal}
         normalised_type = _normalise_voice_agent_type(agent_type)
-        is_claude = (agent_type or "claude").strip().lower() in _CLAUDE_AGENT_TYPE_ALIASES
+        coding = resolve_coding_agent(agent_type, self._get_settings())
+        is_claude = coding is not None
+        if coding == "coder" and not self._get_settings().coder.enabled:
+            return {"ok": False, "error": "the native coder is switched off "
+                    "(BOB_CODER=off) — use agent_type='claude'"}
         if is_claude:
-            agent_type = "claude"
+            agent_type = coding or "claude"
         if normalised_type == "openai_voice" or (contact_id and not is_claude):
             agent_type = "openai_voice"
             # Unknown modality vocabulary defaults to phone — never guess toward
@@ -261,6 +291,7 @@ class SubagentService(BaseService):
             idempotency_key=f"subagent_spawn:{subagent_id}",
             payload={"subagent_id": subagent_id, "task": task,
                      "executor": agent_type,
+                     "signoff": signoff if agent_type == "coder" else "none",
                      "parent_session_key": parent_session_key},
         )
         if not spawn.get("ok"):
@@ -359,6 +390,9 @@ class SubagentService(BaseService):
         if row["agent_type"] == "local":
             return {"ok": False, "error": "local subagents are retired — "
                     "this one cannot be resumed. " + _SELF_WORK_GUIDANCE}
+        if row["agent_type"] == "coder":
+            from server.services.coder.runner import CoderRunner
+            return await CoderRunner(self.ctx).deliver(subagent_id, message)
         session_key = row["session_key"]
 
         async with _get_lock(subagent_id):
@@ -734,6 +768,11 @@ def _register_spawn_executor() -> None:
         existing = _running_tasks.get(subagent_id)
         if existing is not None and not existing.done():
             return subagent_id  # run already in flight
+        if payload.get("executor") == "coder":
+            from server.services.coder.runner import CoderRunner
+            await CoderRunner(ctx).start(subagent_id, payload.get("task", ""),
+                                         signoff=payload.get("signoff") or "none")
+            return subagent_id
         svc = SubagentService(ctx)
         t = asyncio.create_task(svc._run_subagent(subagent_id, payload.get("task", "")))
         _running_tasks[subagent_id] = t
