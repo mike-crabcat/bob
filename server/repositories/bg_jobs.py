@@ -35,16 +35,17 @@ class BgJobsRepository:
         log: str,
         now_iso: str,
         keep_alive: bool = False,
+        revive_attempts: int = 0,
     ) -> int:
         await self.db.execute(
             """INSERT INTO bg_jobs
                (name, unit, mechanism, pid, pid_start_time, command, description,
                 source, status, wake_on_exit, parent_session_key, delivery, log,
-                started_at, created_at, updated_at, keep_alive)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, '', ?, ?, ?, ?, ?)""",
+                started_at, created_at, updated_at, keep_alive, revive_attempts)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, '', ?, ?, ?, ?, ?, ?)""",
             (name, unit, mechanism, pid, pid_start_time, command, description,
              source, int(wake_on_exit), parent_session_key, log,
-             now_iso, now_iso, now_iso, int(keep_alive)))
+             now_iso, now_iso, now_iso, int(keep_alive), revive_attempts))
         row = await self.db.fetch_one(
             "SELECT id FROM bg_jobs WHERE name = ? AND status = 'running'", (name,))
         return int(row["id"]) if row else 0
@@ -80,7 +81,42 @@ class BgJobsRepository:
             "UPDATE bg_jobs SET delivery = ?, updated_at = ? WHERE id = ?",
             (state, now_iso, job_id))
 
+    async def schedule_revive(
+        self, job_id: int, *, revive_at: str, attempts: int, now_iso: str,
+    ) -> None:
+        """Park a dead keep-alive row for a delayed restart (the watcher
+        picks it up once revive_at passes)."""
+        await self.db.execute(
+            """UPDATE bg_jobs SET revive_at = ?, revive_attempts = ?, updated_at = ?
+               WHERE id = ?""",
+            (revive_at, attempts, now_iso, job_id))
+
+    async def clear_revive(self, *, name: str, now_iso: str) -> int:
+        """Cancel pending delayed restarts for ``name`` (retry taken, the
+        operator started or stopped it). Returns rows cleared."""
+        row = await self.db.fetch_one(
+            "SELECT COUNT(*) AS n FROM bg_jobs WHERE name = ? AND revive_at IS NOT NULL",
+            (name,))
+        await self.db.execute(
+            """UPDATE bg_jobs SET revive_at = NULL, updated_at = ?
+               WHERE name = ? AND revive_at IS NOT NULL""",
+            (now_iso, name))
+        return int(row["n"]) if row else 0
+
     # -------------------------------------------------------------- reads
+
+    async def due_revives(self, now_iso: str) -> list[dict[str, Any]]:
+        rows = await self.db.fetch_all(
+            """SELECT * FROM bg_jobs
+               WHERE revive_at IS NOT NULL AND revive_at <= ?
+               ORDER BY revive_at""",
+            (now_iso,))
+        return [dict(r) for r in rows] if rows else []
+
+    async def pending_revives(self) -> list[dict[str, Any]]:
+        rows = await self.db.fetch_all(
+            "SELECT * FROM bg_jobs WHERE revive_at IS NOT NULL ORDER BY revive_at")
+        return [dict(r) for r in rows] if rows else []
 
     async def get(self, job_id: int) -> dict[str, Any] | None:
         row = await self.db.fetch_one(

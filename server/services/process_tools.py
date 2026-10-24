@@ -71,6 +71,14 @@ _MAX_PROCESSES = 24
 # keep-alive daemons: starts per name per rolling hour before the watcher
 # stops restarting and alerts the owner (a crash loop, not a blip).
 _KEEP_ALIVE_MAX_STARTS = 3
+# Past the cap (or when a restart fails outright) the dead row is parked
+# for delayed retries at these offsets before the watcher gives up — a
+# daemon revived at boot often dies only because what it talks to is still
+# coming up (frigate-watchd vs Frigate, 2026-10-23 power cut).
+_KEEP_ALIVE_RETRY_DELAYS = (60, 300, 900)
+# A run that lasted this long wasn't part of a crash loop: its death starts
+# a fresh retry budget.
+_KEEP_ALIVE_STABLE_SECONDS = 600
 _MAX_LOG_CHARS = 30_000
 _NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,63}$")
 _UNIT_PREFIX = "bg-"
@@ -344,6 +352,7 @@ async def _start_core(
     ctx: AppContext, *, name: str, command: str, description: str,
     wake: bool, ttl_seconds: int, parent_session_key: str, source: str,
     keep_alive: bool = False,
+    revive_attempts: int = 0,
 ) -> tuple[int | None, str]:
     """Validate + spawn + insert the bg_jobs row. Returns (row_id, message);
     row_id is None on failure with the message explaining why."""
@@ -430,7 +439,10 @@ async def _start_core(
         log=str(log.relative_to(ws)),
         now_iso=utcnow().isoformat(),
         keep_alive=keep_alive,
+        revive_attempts=revive_attempts,
     )
+    # any successful start supersedes a pending delayed restart
+    await repo.clear_revive(name=name, now_iso=utcnow().isoformat())
     how = f"unit bg-{name}.service" if mechanism == "systemd" else "setsid"
     tail = (
         " You'll be woken with the output when it finishes; send any artifact then."
@@ -634,36 +646,90 @@ async def poll_bg_jobs(ctx: AppContext) -> None:
                 await repo.set_delivery(row["id"], "delivered", now)
                 logger.info("bg job %s wake delivered", row["name"])
 
+    for row in await repo.due_revives(utcnow().isoformat()):
+        await _retry_revive(ctx, row)
+
+
+def _restart_kwargs(row: dict) -> dict:
+    return dict(
+        name=row["name"], command=row["command"],
+        description=row.get("description") or "", wake=False, ttl_seconds=0,
+        parent_session_key=row.get("parent_session_key") or "",
+        source=row.get("source") or "bg_start", keep_alive=True)
+
 
 async def _revive(ctx: AppContext, row: dict, *, status: str | None,
                   result: str | None) -> None:
     """Restart a dead keep-alive daemon under the same name and command —
-    after a crash or a reboot (its transient unit is gone). At most
-    _KEEP_ALIVE_MAX_STARTS starts per name per hour: past that it's a crash
-    loop, so stop restarting and tell the owner once (no running row is
-    left, so the watcher doesn't revisit it)."""
+    after a crash or a reboot (its transient unit is gone). Up to
+    _KEEP_ALIVE_MAX_STARTS starts per name per hour restart immediately;
+    past that (a crash loop), or when the restart itself fails, the row is
+    parked for delayed retries (_KEEP_ALIVE_RETRY_DELAYS) and the owner is
+    told only once those run out."""
     repo = BgJobsRepository(ctx.db)
     name = row["name"]
+    why = f"{status or 'exited'}: {result or 'unknown'}"
+    lived = (utcnow() - _dt.datetime.fromisoformat(row["started_at"])).total_seconds()
+    attempts = 0 if lived >= _KEEP_ALIVE_STABLE_SECONDS \
+        else int(row.get("revive_attempts") or 0)
     since = (utcnow() - _dt.timedelta(hours=1)).isoformat()
     starts = await repo.starts_since(name, since)
-    why = f"{status or 'exited'}: {result or 'unknown'}"
     if starts >= _KEEP_ALIVE_MAX_STARTS:
-        logger.warning("bg keep-alive: %s died again (%s) — %d starts in the last "
-                       "hour, giving up", name, why, starts)
-        await _alert_owner(ctx, row, f"{name} keeps dying ({starts} starts in the "
-                           f"last hour, last {why}). I've stopped restarting it.")
+        await _schedule_or_give_up(
+            ctx, row, attempts,
+            reason=f"{starts} starts in the last hour, last {why}",
+            headline=f"{name} keeps dying ({starts} starts in the last hour, "
+                     f"last {why}).")
         return
     job_id, message = await _start_core(
-        ctx, name=name, command=row["command"],
-        description=row.get("description") or "", wake=False, ttl_seconds=0,
-        parent_session_key=row.get("parent_session_key") or "",
-        source=row.get("source") or "bg_start", keep_alive=True)
+        ctx, **_restart_kwargs(row), revive_attempts=attempts)
     if job_id is None:
-        logger.warning("bg keep-alive: restart of %s failed: %s", name, message)
-        await _alert_owner(ctx, row, f"{name} died ({why}) and the automatic "
-                           f"restart failed: {message.removeprefix('Error: ')}")
+        await _schedule_or_give_up(
+            ctx, row, attempts, reason=f"restart failed: {message}",
+            headline=f"{name} died ({why}) and the automatic restart failed: "
+                     f"{message.removeprefix('Error: ')}.")
         return
     logger.warning("bg keep-alive: %s died (%s) — restarted (job %s)", name, why, job_id)
+
+
+async def _retry_revive(ctx: AppContext, row: dict) -> None:
+    """A parked keep-alive row's delayed retry is due: start it again (the
+    hourly start cap doesn't apply — the delay is the throttle)."""
+    repo = BgJobsRepository(ctx.db)
+    name = row["name"]
+    now = utcnow().isoformat()
+    await repo.clear_revive(name=name, now_iso=now)
+    if await repo.get_running_by_name(name) is not None:
+        return  # someone already started it
+    attempts = int(row.get("revive_attempts") or 0)
+    job_id, message = await _start_core(
+        ctx, **_restart_kwargs(row), revive_attempts=attempts)
+    if job_id is None:
+        await _schedule_or_give_up(
+            ctx, row, attempts, reason=f"retry failed: {message}",
+            headline=f"{name} is down and {attempts} delayed restarts failed, "
+                     f"last: {message.removeprefix('Error: ')}.")
+        return
+    logger.warning("bg keep-alive: %s delayed retry %d — restarted (job %s)",
+                   name, attempts, job_id)
+
+
+async def _schedule_or_give_up(ctx: AppContext, row: dict, attempts: int, *,
+                               reason: str, headline: str) -> None:
+    repo = BgJobsRepository(ctx.db)
+    name = row["name"]
+    if attempts < len(_KEEP_ALIVE_RETRY_DELAYS):
+        delay = _KEEP_ALIVE_RETRY_DELAYS[attempts]
+        at = utcnow() + _dt.timedelta(seconds=delay)
+        await repo.schedule_revive(row["id"], revive_at=at.isoformat(),
+                                   attempts=attempts + 1, now_iso=utcnow().isoformat())
+        logger.warning("bg keep-alive: %s down (%s) — retry %d/%d in %ds",
+                       name, reason.splitlines()[0], attempts + 1,
+                       len(_KEEP_ALIVE_RETRY_DELAYS), delay)
+        return
+    logger.warning("bg keep-alive: %s down (%s) — retries exhausted, giving up",
+                   name, reason.splitlines()[0])
+    await _alert_owner(ctx, row, f"{headline} I've stopped restarting it.")
 
 
 async def _alert_owner(ctx: AppContext, row: dict, headline: str) -> None:
@@ -835,7 +901,7 @@ def make_process_tools(ctx: AppContext, session_key: str = ""):
         elif all:
             rows = await repo.list(limit=50)
         else:
-            rows = await repo.running_rows()
+            rows = await repo.running_rows() + await repo.pending_revives()
 
         if not rows:
             return "No background processes running." if not all else \
@@ -859,6 +925,9 @@ def make_process_tools(ctx: AppContext, session_key: str = ""):
                 extras.append("keep-alive")
             if r.get("delivery") == "pending":
                 extras.append("WAKE OWED")
+            if r.get("revive_at"):
+                extras.append(f"restart pending {r['revive_at'][:19]}Z, "
+                              f"retry {r.get('revive_attempts')}")
             up = ""
             if alive:
                 started = _dt.datetime.fromisoformat(r["started_at"])
@@ -896,6 +965,8 @@ def make_process_tools(ctx: AppContext, session_key: str = ""):
         repo = BgJobsRepository(ctx.db)
         row = await repo.get_running_by_name(name)
         if row is None:
+            if await repo.clear_revive(name=name, now_iso=utcnow().isoformat()):
+                return f"{name}: was not running; pending keep-alive restart cancelled."
             return f"{name}: was not running."
         outcome = await _terminate(row)
         await repo.mark_terminal(
