@@ -85,6 +85,41 @@ async def test_signoff_blocks_changes_until_approved(ctx, ws):
     assert "Created x.py" in await t["write_file"](path="x.py", content="1\n")
 
 
+def _live_skill(ws: Path) -> Path:
+    d = ws / "skills" / "game"
+    (d / "daemon").mkdir(parents=True)
+    (d / "daemon" / "server.py").write_text("serve()\n")
+    (d / "skill.md").write_text("# game\n")
+    return d
+
+
+async def test_existing_skill_files_cannot_be_deleted_or_overwritten(ctx, ws):
+    # 2026-10-25: a stale goal's coder deleted a live game's daemon as "stale artifacts".
+    d = _live_skill(ws)
+    st = _state(ws)
+    t = _tools(ctx, st)
+    out = await t["apply_patch"](patch="*** Begin Patch\n*** Delete File: skills/game/daemon/server.py\n*** End Patch")
+    assert out.startswith("Error: patch not applied") and "skills/game is an existing skill" in out
+    assert "ask_bob(kind='approval')" in out
+    out = await t["write_file"](path="skills/game/skill.md", content="# mine now\n")
+    assert "refused to overwrite skills/game/skill.md" in out
+    out = await t["bash"](command="rm -rf skills/game/daemon")
+    assert "refused to run a delete/move command" in out
+    assert (d / "daemon" / "server.py").exists() and (d / "skill.md").read_text() == "# game\n"
+    # edits and new files are still free; so is reworking a file this run created
+    await t["read_file"](path="skills/game/skill.md")
+    assert "Error" not in await t["edit_file"](path="skills/game/skill.md", old_string="# game", new_string="# Game")
+    assert "Created" in await t["write_file"](path="skills/game/extra.py", content="1\n")
+    assert "Overwrote" in await t["write_file"](path="skills/game/extra.py", content="2\n")
+    assert "Created" in await t["write_file"](path="skills/fresh/skill.md", content="# new\n")
+    # an approval ask is tagged with the skill; once unlocked, deletes go through
+    await t["ask_bob"](question="Delete skills/game/daemon/server.py? It is replaced by new.py", kind="approval")
+    assert st.pending_question is not None and st.pending_question["skill"] == "game"
+    st.skill_unlocks.append("game")
+    assert (await t["apply_patch"](patch="*** Begin Patch\n*** Delete File: skills/game/daemon/server.py\n"
+                                         "*** End Patch")).startswith("Patch applied")
+
+
 async def test_grep_glob_plan_ask_finish(ctx, ws):
     (ws / "src").mkdir()
     (ws / "src" / "m.py").write_text("def needle():\n    pass\n")
@@ -235,6 +270,32 @@ async def test_ask_bob_parks_wakes_parent_and_resumes_on_answer(ctx, ws, scripte
     assert out["ok"] and out["status"] == "running"
     row = await _settle(ctx, sid)
     assert "parser rewritten" in row["result"]
+
+
+@pytest.mark.parametrize("answer, unlocked", [("Yes, go ahead", True), ("No, leave it alone", False)])
+async def test_skill_approval_answer_unlocks_only_on_yes(ctx, ws, scripted, parent, answer, unlocked):
+    _live_skill(ws)
+    patch = "*** Begin Patch\n*** Delete File: skills/game/skill.md\n*** End Patch"
+
+    async def ask(msgs, t, kw):
+        assert "existing skill" in await t["apply_patch"](patch=patch)
+        await t["ask_bob"](question="Delete skills/game/skill.md?", kind="approval")
+        return "should not be seen"
+
+    async def after(msgs, t, kw):
+        out = await t["apply_patch"](patch=patch)
+        assert out.startswith("Patch applied") == unlocked
+        await t["finish"](result="done")
+        return None
+
+    scripted["steps"] += [ask, after]
+    sid = await _spawn(ctx)
+    await _settle(ctx, sid)
+    from server.services.subagent_service import SubagentService
+    await SubagentService(ctx).message_subagent(sid, answer, parent_session_key="parent")
+    await _settle(ctx, sid)
+    assert ("game" in CoderState.load(ws, sid).skill_unlocks) == unlocked
+    assert (ws / "skills" / "game" / "skill.md").exists() != unlocked
 
 
 async def test_message_while_running_lands_at_next_tool_boundary(ctx, ws, scripted, parent):

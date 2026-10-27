@@ -71,6 +71,11 @@ class CoderState:
     pending_question: dict[str, Any] | None = None
     questions_asked: int = 0
     plan_approved: bool = False
+    # Existing skills Bob approved this run to delete/overwrite files in
+    # (tools._skill_block). 2026-10-25: a stale build goal's coder deleted a
+    # live game's daemon as "stale artifacts".
+    skill_unlocks: list[str] = field(default_factory=_strs)
+    skill_lock_pending: str | None = None
     finished: dict[str, Any] | None = None
     iterations: int = 0
     segments: int = 0

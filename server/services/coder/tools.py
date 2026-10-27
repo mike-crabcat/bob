@@ -13,6 +13,8 @@ import asyncio
 import fnmatch
 import json
 import os
+import re
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -26,6 +28,11 @@ GREP_MAX = 200
 GLOB_MAX = 300
 _SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", ".undo"}
 ASK_KINDS = ("clarify", "plan_signoff", "approval")
+# Shell commands that delete or move files; checked against skills/<name>.
+_DESTRUCTIVE_RE = re.compile(
+    r"(?:^|[\s;&|(])(?:rm|rmdir|mv|unlink|shred|truncate)\s|\s-delete\b|"
+    r"rsync\s[^\n]*--delete|git\s+(?:clean|checkout|restore|rm)\b|>\s*skills/")
+_SKILL_PATH_RE = re.compile(r"(?:^|[\s'\"=/(])skills/([A-Za-z0-9_.-]+)")
 
 
 def _rel(ws: Path, p: Path) -> str:
@@ -81,6 +88,42 @@ def make_coder_tools(ctx: AppContext, state: CoderState, *,
                 "files — write the plan with update_plan, then call "
                 "ask_bob(question=<the plan>, kind='plan_signoff') and wait.")
 
+    skills_root = ws / "skills"
+
+    def _skill_of(p: Path) -> str | None:
+        try:
+            parts = p.resolve().relative_to(skills_root).parts
+        except ValueError:
+            return None
+        return parts[0] if len(parts) >= 2 else None
+
+    def _skill_block(p: Path, action: str) -> str | None:
+        """Deleting, overwriting or moving a file that already existed in
+        someone's skill needs Bob's approval for that skill. Edits and new
+        files are free. A coder once 'reconciled stale artifacts' by deleting
+        a live game's daemon (2026-10-25)."""
+        skill = _skill_of(p)
+        if skill is None or skill in state.skill_unlocks:
+            return None
+        if not p.is_file() or state.touched.get(_rel(ws, p)) is False:
+            return None    # not there, or this run created it
+        return _skill_refusal(skill, f"{action} {_rel(ws, p)}")
+
+    def _skill_refusal(skill: str, what: str) -> str:
+        files = [f for f in (skills_root / skill).rglob("*")
+                 if f.is_file() and not any(part in _SKIP_DIRS for part in f.parts)]
+        newest = max((_mtime(f) for f in files), default=0.0)
+        age_h = (time.time() - newest) / 3600 if newest else 0.0
+        sample = ", ".join(_rel(ws, f) for f in sorted(files, key=_mtime, reverse=True)[:6])
+        state.skill_lock_pending = skill
+        state.save()
+        return (f"Error: refused to {what}. skills/{skill} is an existing skill ({len(files)} files, "
+                f"last changed {age_h:.1f}h ago, e.g. {sample}). It may be live and in use: treat it "
+                "as someone's working code, not stale debris, even if your brief names this path. "
+                "Add or edit files alongside it instead. If you really must delete, overwrite or "
+                f"move its files, call ask_bob(kind='approval') saying exactly which files in "
+                f"skills/{skill} you'd remove or replace and why, and wait for his answer.")
+
     def _resolve_w(path: str) -> Path:
         return resolve_writable(ctx, path)
 
@@ -134,7 +177,8 @@ def make_coder_tools(ctx: AppContext, state: CoderState, *,
             p = _resolve_w(path)
         except ValueError as e:
             return f"Error: {e}"
-        for check in (_signoff_block(p), _stale(p, require_read=False)):
+        for check in (_signoff_block(p), _stale(p, require_read=False),
+                      _skill_block(p, "overwrite")):
             if check:
                 return check
         rel = _rel(ws, p)
@@ -178,6 +222,9 @@ Give ~3 lines of context around each change so the hunk matches exactly one plac
             for check in (_signoff_block(p), _stale(p, require_read=False)):
                 if check:
                     return check.replace("Error:", "Error: patch not applied —", 1)
+        for p in planned.deletes:
+            if p not in planned.writes and (check := _skill_block(p, "delete")):
+                return check.replace("Error:", "Error: patch not applied —", 1)
         for p in list(planned.writes) + planned.deletes:
             state.snapshot_before_write(_rel(ws, p), p)
         for p, text in planned.writes.items():
@@ -293,6 +340,8 @@ Give ~3 lines of context around each change so the hunk matches exactly one plac
                     "this task — decide this one yourself and note the assumption "
                     "in your final result.")
         state.pending_question = {"question": question.strip()[:3000], "kind": kind}
+        if kind == "approval" and state.skill_lock_pending:
+            state.pending_question["skill"] = state.skill_lock_pending
         state.questions_asked += 1
         state.status = "parked"
         state.save()
@@ -339,6 +388,10 @@ Give ~3 lines of context around each change so the hunk matches exactly one plac
         # stderr folded in and the exit code always shown: the plain bash
         # tool returns stdout only on success, so a passing unittest run
         # (which reports on stderr) came back blank (smoke test 2026-10-18).
+        if _DESTRUCTIVE_RE.search(command):
+            for skill in sorted(set(_SKILL_PATH_RE.findall(command))):
+                if (skills_root / skill).is_dir() and skill not in state.skill_unlocks:
+                    return _skill_refusal(skill, "run a delete/move command on")
         out = await inner_bash(command=f"{{ {command}\n}} 2>&1; printf '\n[exit %s]' \"$?\"")
         return str(out)
 

@@ -185,6 +185,17 @@ class CoderRunner:
         if state.pending_question is not None:
             kind = state.pending_question.get("kind")
             content = f"[Bob's answer to your {kind} question] {message}"
+            skill = state.pending_question.get("skill")
+            if kind == "approval" and skill:
+                if plan_answer_approves(message):
+                    if skill not in state.skill_unlocks:
+                        state.skill_unlocks.append(skill)
+                    content += (f"\n\n(Recorded as approval — you may now delete or overwrite "
+                                f"files in skills/{skill}.)")
+                else:
+                    content += (f"\n\n(Not recorded as approval — leave the existing files in "
+                                f"skills/{skill} alone; work alongside them or ask again.)")
+                state.skill_lock_pending = None
             if kind == "plan_signoff":
                 if plan_answer_approves(message):
                     state.plan_approved = True

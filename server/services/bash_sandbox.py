@@ -50,13 +50,14 @@ _RW_DEVICES = ("/dev/null", "/dev/zero", "/dev/tty", "/dev/pts", "/dev/shm")
 # TCP connect allowlist (2026-10-12 skills audit). 80/443 web; 9223 Bob's
 # headless Chrome CDP; 9222 the operator's Chrome CDP (browser skill uses
 # it today); local skill daemons: 8460 perth, 8791 cryptobro, 8017
-# aus-legal, 8787/8788 share-files, 8010/8012 radio, 5000 frigate; 1400
+# aus-legal, 8787/8788 share-files, 8010/8012 radio, 5000 frigate, 8466
+# mystery-atlas (game daemon; its story secrets stay outside the sandbox); 1400
 # Sonos (LAN). Deliberately ABSENT: 8420 Bob's API, 8430 the WhatsApp
 # bridge, 8443/5173 dashboard, 18789/18791 OpenClaw, 11434 ollama.
 # Override with BOB_BASH_SANDBOX_PORTS="80,443,…". Bob's own API port is
 # removed even if listed.
 _DEFAULT_PORTS = (80, 443, 9223, 9222, 8460, 8791, 8017, 8787, 8788,
-                  8010, 8012, 5000, 1400)
+                  8010, 8012, 5000, 8466, 1400)
 
 # Private scratch dir, exported as TMPDIR — shared /tmp holds other
 # processes' files (agent transcripts, eval worlds), so it isn't granted.

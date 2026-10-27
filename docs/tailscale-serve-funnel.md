@@ -5,7 +5,7 @@ something (paths dropped, dashboard exposed, Twilio webhooks unreachable).
 This is the canonical snapshot + rebuild commands + rules. **Re-read it
 before touching `tailscale serve`, and update it after every change.**
 
-Snapshot date: **2026-10-14** (tailscale 1.86.2 — **the serve/funnel CLI
+Snapshot date: **2026-10-24** (tailscale 1.86.2 — **the serve/funnel CLI
 syntax changed in 1.86**; the rebuild commands below are the new
 `--set-path` form, verified live). Re-capture the live truth any time with:
 
@@ -48,6 +48,7 @@ only through the named paths below. Unmapped paths 404 at the funnel.
 | `/blackline` | `http://127.0.0.1:8788` | `bg-blackline.service` (`skills/blackline/blackline.py`) | Document-sanitisation UI (Helen's tool) — app-level password gate on ALL routes + 5-fail/10-min login lockout (added 2026-09-23 with the public mount); holds sensitive case data |
 | `/radiotranscript` | `http://127.0.0.1:8011/radiotranscript` | radio transcript host (python, 8011) | Live radio transcript feed |
 | `/share/d` | `http://127.0.0.1:8787/d` | `bg-share-files.service` (`skills/share-files/server.py`) | Bob's self-hosted expiring file links (share-files skill) — download path ONLY; upload/admin API (`/api/*`) stays loopback. Links are 256-bit unguessable, 5 min–7 day expiry, revocable (added 2026-10-09, Mike-approved public; replaced onlyfiles.com) |
+| `/mystery-atlas` | `http://127.0.0.1:8466/mystery-atlas` | `mystery-atlas.service` (`skills/mystery-atlas/daemon/server.py`) | Read-only Mystery Atlas case maps — **OPEN** but per-game unguessable token (`/mystery-atlas/<token>/`), rate-limited; the game API (`/api/*`) stays loopback (added 2026-10-24 with `tailscale funnel --bg … --set-path`, funnel stayed on) |
 
 Removed 2026-09-23: the three `/figurine/*` paths (upstream 8777) and
 `/gnome` (upstream 8778, added 2026-09-22 by Bob for the smith-gnome share
@@ -127,6 +128,7 @@ tailscale serve --bg --https=443 --set-path=/aus-legal/search --yes http://127.0
 tailscale serve --bg --https=443 --set-path=/aus-legal/cite  --yes http://127.0.0.1:8017/cite
 tailscale serve --bg --https=443 --set-path=/blackline   --yes http://127.0.0.1:8788
 tailscale serve --bg --https=443 --set-path=/share/d     --yes http://127.0.0.1:8787/d
+tailscale serve --bg --https=443 --set-path=/mystery-atlas --yes http://127.0.0.1:8466/mystery-atlas
 
 # turn the whole 443 vhost public (the only funnel step — mounts above are
 # tailnet-only until this runs). Anchor on a named path: NO root mount.
