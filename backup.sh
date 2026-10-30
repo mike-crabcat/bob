@@ -15,13 +15,17 @@ WORKSPACE_DIR="$HOME/workspace"
 # Collect files into a temp staging dir
 # Stage on data2 too — /tmp sits on the root disk and fills it mid-backup
 STAGE=$(mktemp -d "${BACKUP_DIR}/.staging.XXXXXX")
-trap 'rm -rf "$STAGE"' EXIT
+# chmod first: the persona bundle (workspace/self) is copied read-only and
+# a bare rm -rf left every night's staging dir behind (~3G by 2026-10-29)
+cleanup() { chmod -R u+w "$STAGE" 2>/dev/null; rm -rf "$STAGE"; }
+trap cleanup EXIT
 
-# Databases (grab WAL/SHM alongside bob.db so the snapshot is crash-consistent)
+# bob.db via SQLite's online backup — consistent while the server writes
+# (a plain cp of db + wal + shm can tear mid-checkpoint)
+mkdir -p "$STAGE/data"
+sqlite3 "$DATA_DIR/bob.db" ".backup '$STAGE/data/bob.db'"
+
 for db in \
-  "$DATA_DIR/bob.db" \
-  "$DATA_DIR/bob.db-wal" \
-  "$DATA_DIR/bob.db-shm" \
   "$DATA_DIR/whatsappbridge/.env"; do
   if [ -f "$db" ]; then
     dest="$STAGE/$(echo "$db" | sed "s|^$HOME/||")"
@@ -44,14 +48,26 @@ fi
 
 # Data directory (non-code runtime data)
 if [ -d "$DATA_DIR" ]; then
-  rsync -a --exclude='*.log' --exclude='backups/' --exclude='bob.db.pre-bob-events-*' "$DATA_DIR/" "$STAGE/data/" 2>/dev/null || \
-    cp -r "$DATA_DIR" "$STAGE/data/"
+  # bob.db* is the .backup above; bob.db.pre-* are one-off migration
+  # snapshots (backups/ likewise) — none belong in every nightly
+  rsync -a --exclude='*.log' --exclude='backups/' --exclude='bob.db' \
+    --exclude='bob.db-wal' --exclude='bob.db-shm' --exclude='bob.db.pre-*' \
+    "$DATA_DIR/" "$STAGE/data/"
 fi
 
 # Workspace directory
 if [ -d "$WORKSPACE_DIR" ]; then
-  rsync -a --exclude='*.log' "$WORKSPACE_DIR/" "$STAGE/workspace/" 2>/dev/null || \
-    cp -r "$WORKSPACE_DIR" "$STAGE/workspace/"
+  # aus-legal: the public corpus + its search indexes are rebuildable
+  # (scripts/rebuild_index.py) and were ~57G of every 43G zip from 22 Sep;
+  # the crawled WA eCourts data is not, and stays in.
+  # No cp fallback: a failed rsync (e.g. disk full) must fail the backup,
+  # not re-copy the whole workspace on top of a partial one.
+  rsync -a --exclude='*.log' \
+    --exclude='skills/aus-legal/data/index/' \
+    --exclude='skills/aus-legal/data/index_old/' \
+    --exclude='skills/aus-legal/data/index_fresh/' \
+    --exclude='skills/aus-legal/data/corpus.jsonl' \
+    "$WORKSPACE_DIR/" "$STAGE/workspace/"
 fi
 
 # Project-level config files (not source code)
@@ -75,3 +91,24 @@ cd - > /dev/null
 
 echo "Backup created: ${BACKUP_PATH}"
 echo "Size: $(du -h "$BACKUP_PATH" | cut -f1)"
+
+# Retention: last 7 dailies + the newest backup of each of the 4 most
+# recent ISO weeks before those. Nothing pruned before 2026-10-29 — 75 zips
+# filled /mnt/data2 and the nightly started failing.
+mapfile -t ALL < <(ls -1 "$BACKUP_DIR"/bob_backup_*.zip | sort -r)
+declare -A KEEP=() WEEKS=()
+for i in "${!ALL[@]}"; do
+  f="${ALL[$i]}"
+  if (( i < 7 )); then KEEP["$f"]=1; continue; fi
+  d=$(basename "$f" | sed -E 's/bob_backup_([0-9-]{10})_.*/\1/')
+  wk=$(date -d "$d" +%G-%V)
+  if [[ -z "${WEEKS[$wk]:-}" && ${#WEEKS[@]} -lt 4 ]]; then
+    WEEKS["$wk"]=1; KEEP["$f"]=1
+  fi
+done
+for f in "${ALL[@]}"; do
+  [[ -n "${KEEP[$f]:-}" ]] || { echo "Pruned: $(basename "$f")"; rm -f "$f"; }
+done
+# staging dirs orphaned by killed runs (never the live one)
+find "$BACKUP_DIR" -maxdepth 1 -name '.staging.*' -mmin +1440 ! -path "$STAGE" \
+  -exec chmod -R u+w {} + -exec rm -rf {} + 2>/dev/null || true
