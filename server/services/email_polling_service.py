@@ -677,13 +677,21 @@ class EmailPollingService(BaseService):
         prior_parts: list[str] = []
         attachment_parts: list[str] = []
 
-        # 1. Resolve agenda
+        # 1. Principal = THIS message's sender, never the thread's starter
+        # (2026-12-20 FMEA: trust was fixed by whoever sent the first message,
+        # so a reply-all into a thread the owner started ran with the owner's
+        # tools — MCP registration included). Same resolution as thread
+        # creation: known address → its contact, unknown → seeded untrusted.
+        from server.services.channel_policies import EmailInboundPolicy
         from server.services.session_agenda_service import SessionAgendaService
-        contact_id = thread.get("contact_id")
-        is_trusted = False
-        if contact_id:
-            from server.repositories.contacts import ContactRepository
-            is_trusted = bool(await ContactRepository(self.db).is_trusted(contact_id))
+        sender_email, sender_name = _parse_from(message.get("from"))
+        sender = await EmailInboundPolicy(self.ctx).resolve_sender(
+            sender_email, sender_name)
+        contact_id, is_trusted = sender.contact_id, sender.is_trusted
+        if contact_id != thread.get("contact_id"):
+            logger.info("email: thread %s turn runs as sender %s (trusted=%s), "
+                        "not thread contact %s", str(thread.get("id", "?"))[:8],
+                        contact_id, is_trusted, thread.get("contact_id"))
         agenda_svc = SessionAgendaService(self.ctx)
         agenda_text = await agenda_svc.get_effective_agenda(
             thread["session_key"], "email",

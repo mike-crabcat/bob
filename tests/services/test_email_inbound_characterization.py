@@ -401,3 +401,32 @@ async def test_saved_attachments_reach_the_stored_email_turn(ctx, db, monkeypatc
         "[Email from: Sender <sender@example.com>]\n[Subject: Question]\n\nHello from email\n\n")
     assert "- email/attachments/invoice.pdf  (application/pdf, 1234 bytes)" in content
     assert "Blocked (executables / code files — never persisted):\n- setup.exe" in content
+
+
+@pytest.mark.asyncio
+async def test_reply_all_runs_as_the_replier_not_the_thread_starter(ctx, db, monkeypatch):
+    """2026-12-20 FMEA: trust was fixed by the thread's first sender, so an
+    untrusted reply-all into a thread a trusted contact started ran with the
+    trusted contact's tools (MCP registration included). The turn's principal
+    is now the current message's sender."""
+    thread = await _create_thread_for_sender(ctx, db, trusted=1)
+    outsider = await _seed_contact(db, "outsider@example.com", trusted=0, name="Outsider")
+    inbox = await db.fetch_one("SELECT * FROM email_inboxes WHERE id = ?", (thread["inbox_id"],))
+    svc, _ = _make_service(ctx)
+    seen: dict = {}
+
+    async def fake_turn_tools(self, **kwargs):
+        seen.update(kwargs)
+        raise RuntimeError("stop after tool assembly")
+
+    monkeypatch.setattr(EmailPollingService, "_email_turn_tools", fake_turn_tools)
+    with pytest.raises(RuntimeError, match="stop after tool assembly"):
+        await svc._dispatch_to_llm(
+            thread, _message(sender='"Outsider" <outsider@example.com>'), inbox)
+    assert seen["is_trusted"] is False and seen["contact_id"] == outsider
+
+    seen.clear()
+    with pytest.raises(RuntimeError, match="stop after tool assembly"):
+        await svc._dispatch_to_llm(
+            thread, _message(sender='"Sender" <sender@example.com>'), inbox)
+    assert seen["is_trusted"] is True and seen["contact_id"] == thread["contact_id"]
