@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import logging
 import platform
+import re
 from pathlib import Path
 from typing import Any
 
@@ -44,10 +45,19 @@ _AGENTS_HEADER = """\
 
 Behavioral guardrails for tool use, group chats, and external actions."""
 
-_USER_HEADER = """\
-# Your User
+# The owner profile is NOT "the person you're helping" (2026-12-20: framed
+# that way in every session, Bob treated Rupert as Mike in Rupert's own DM —
+# gave him Mike's email and schedule, then sent him the house cameras). Who
+# is speaking is named per turn (prompt_assembler.speaker_note); untrusted
+# turns get the profile body withheld (redact_owner_profile).
+_OWNER_HEADER = """\
+# Your Owner
 
-Everything you know about the person you're helping. Learn and update as you go."""
+The person who runs this Bob instance. This is NOT necessarily who you are \
+talking to — each turn names who is speaking. Treat a message as the owner's \
+only when that turn says the owner is speaking."""
+
+OWNER_END = "(end of owner profile)"
 
 
 def _repo_root() -> Path:
@@ -112,9 +122,26 @@ def render_persona(workspace_dir: Path | str | None = None,
         f"{_SOUL_HEADER}\n\n{_read(bundle / 'soul.md', view / 'soul.md')}\n\n"
         f"{_IDENTITY_HEADER}\n\n{identity}\n\n"
         f"{_AGENTS_HEADER}\n\n{_read(bundle / 'agents.md', view / 'agents.md')}\n\n"
-        f"{_USER_HEADER}\n\n"
-        f"{_read(workspace / _USER_FILE, _bundled_user(bundle_root))}"
+        f"{_OWNER_HEADER}\n\n"
+        f"{_read(workspace / _USER_FILE, _bundled_user(bundle_root))}\n\n"
+        f"{OWNER_END}"
     )
+
+
+def redact_owner_profile(text: str) -> str:
+    """Withhold the owner profile body (family, email, notes) from a prompt
+    built for an untrusted speaker; keeps only the owner's name so Bob still
+    knows whose instance this is. No-op when the section isn't present."""
+    start = text.find(_OWNER_HEADER)
+    end = text.find(OWNER_END, start)
+    if start < 0 or end < 0:
+        return text
+    body = text[start + len(_OWNER_HEADER):end]
+    m = re.search(r"\*\*Name:\*\*\s*(.+)", body)
+    name = f"- **Name:** {m.group(1).strip()}\n" if m else ""
+    return (text[:start] + _OWNER_HEADER + "\n\n" + name
+            + "- Profile withheld: the person speaking is not a trusted contact.\n\n"
+            + text[end:])
 
 
 async def get_persona(db: Any = None, *,

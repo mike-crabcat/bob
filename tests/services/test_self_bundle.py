@@ -138,7 +138,7 @@ def test_render_persona_from_the_bundle(tmp_path):
     assert "# Your Soul" in rendered and "SOUL BODY" in rendered
     assert "# Your Identity" in rendered and "- **Name:** Bob" in rendered
     assert "# Your Agents" in rendered and "AGENTS BODY" in rendered
-    assert "# Your User" in rendered and "USER BODY" in rendered
+    assert "# Your Owner" in rendered and "USER BODY" in rendered
     # {host} substituted with the real hostname
     assert "{host}" not in rendered
     assert platform.node() in rendered

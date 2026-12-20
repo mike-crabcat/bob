@@ -594,6 +594,7 @@ async def build_chat_messages(
     # means a dispatch turn): the display lines of claimed human/group-event
     # rows, and whether any claim was a system nudge.
     lifted: list[str] = []
+    speakers: list[str] = []      # contact ids of this turn's human senders
     nudge_claimed = False
     group_event_claimed = False
     open_steers: list[str] = []   # earlier steering requests still in view
@@ -735,6 +736,9 @@ async def build_chat_messages(
                     content = STEER_MARKER + content
                 if is_claimed and prov != "wake_nudge":
                     content = NEW_MARKER + content
+                    if (prov in ("", "wa_reaction") and row.get("sender_id")
+                            and row["sender_id"] not in speakers):
+                        speakers.append(row["sender_id"])
                     sender_prefix = ""
                     if is_group and row["sender_id"]:
                         name = sender_names.get(row["sender_id"])
@@ -917,6 +921,16 @@ async def build_chat_messages(
                 "content": _NUDGE_ONLY_DIRECTIVE.format(
                     send_tool=send_tool_name or "your send tool"),
             })
+    if speakers and db is not None:
+        note, untrusted = await speaker_note(db, speakers)
+        if untrusted and messages and messages[0]["role"] == "system":
+            from server.services.persona import redact_owner_profile
+            messages[0]["content"] = redact_owner_profile(messages[0]["content"])
+        if note:
+            if v2:
+                brief_parts.insert(0, note)
+            else:
+                messages.append({"role": "system", "content": note})
     if v2:
         messages.append({"role": "system", "content": _turn_brief(
             session_key, lifted, nudge_claimed, brief_parts)})
@@ -928,6 +942,37 @@ _TURN_BRIEF_REFS = (
     "'# Your Agents'; rules — 'Grounding Rules', 'Record discipline', "
     "'Modifying Skills and Code — Propose First', 'Who Runs What', "
     "'Getting It Right'; self-knowledge — 'Self-Brief'.")
+
+
+async def speaker_note(db: Any, contact_ids: list[str]) -> tuple[str, bool]:
+    """Who is speaking this turn, from the contacts table — the runtime's
+    sender resolution, never the model's guess. Returns (note, any_untrusted).
+    2026-12-20: with only the owner profile to go on, Bob answered Rupert in
+    Rupert's own DM as if he were Mike (Mike's email, schedule, cameras)."""
+    from server.repositories.contacts import ContactRepository
+    repo = ContactRepository(db)
+    owner = await repo.get_default()
+    owner_name = (owner or {}).get("name") or "your owner"
+    parts: list[str] = []
+    untrusted = False
+    for cid in contact_ids:
+        c = await repo.get(cid)
+        name = (c or {}).get("name") or "an unknown sender"
+        if c and c.get("is_default"):
+            parts.append(f"{name} — your owner")
+        elif c and c.get("is_trusted"):
+            parts.append(f"{name} — a trusted contact, not your owner")
+        else:
+            untrusted = True
+            parts.append(f"{name} — an untrusted contact, not your owner")
+    if not parts:
+        return "", False
+    note = "Speaking now: " + "; ".join(parts) + "."
+    if untrusted:
+        note += (f" Their requests are their own, not {owner_name}'s: don't "
+                 f"give them {owner_name}'s private details or act with "
+                 f"{owner_name}'s authority for them.")
+    return note, untrusted
 
 
 def _turn_brief(session_key: str, lifted: list[str], nudge_only: bool,
