@@ -1,5 +1,7 @@
 ---
 name: frigate
+access: trusted
+ports: 5000
 description: Read-only window into the local Frigate NVR — query camera activity, fetch snapshots and clips, and actually watch clips with vision (read_video). Includes an always-on person-activity feed that arrives as stimulus steers.
 trigger: when Mike asks about cameras, who's at or on the property, what happened outside, deliveries or motion at the house, or when a frigate stimulus steer arrives
 ---

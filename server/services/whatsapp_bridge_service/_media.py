@@ -21,7 +21,8 @@ from server.services.phone_utils import normalize_phone
 logger = logging.getLogger(__name__)
 
 
-def resolve_sendable_media(workspace_dir: Any, media_path: str) -> Path | str:
+def resolve_sendable_media(workspace_dir: Any, media_path: str, *,
+                           restricted: bool = False) -> Path | str:
     """Resolve a tool-supplied media_path against the workspace directory.
 
     Returns the resolved Path when it names an existing file inside the
@@ -35,6 +36,12 @@ def resolve_sendable_media(workspace_dir: Any, media_path: str) -> Path | str:
         return "Error: path escapes workspace"
     if not resolved.is_file():
         return f"Error: file not found: {media_path}"
+    if restricted:
+        # Untrusted principal: never send out of an ``access: trusted``
+        # skill folder (frigate keeps its snapshots/clips there).
+        from server.services.skill_loader import is_trusted_only_path
+        if is_trusted_only_path(workspace, resolved.relative_to(workspace)):
+            return "Error: that file is limited to trusted contacts"
     return resolved
 
 

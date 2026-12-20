@@ -1264,8 +1264,17 @@ class WhatsAppBridgeService(BaseService, GroupEventsMixin, SlashCommandsMixin, R
 
         wa_service = self
 
+        # Restricted principal (2026-12-20 camera-montage incident): an
+        # untrusted human started this turn, or it wakes an untrusted
+        # contact's DM. Trusted-only skills, their files and ports are then
+        # unreachable — enforced in the tools, not the prompt. System wakes
+        # into groups (no contact) stay unrestricted: routines like the
+        # crypto morning report run there.
+        restricted = not is_trusted and (human_initiated or contact_id is not None)
+
         # Core tools (workspace, memory, docs, changelog, email_send, contact, phone, reflection, delegation)
-        tools = build_common_tools(self.ctx, session_key=session_key, is_trusted=is_trusted, contact_id=contact_id)
+        tools = build_common_tools(self.ctx, session_key=session_key, is_trusted=is_trusted,
+                                   contact_id=contact_id, restricted=restricted)
 
         # Group-specific tools
         if chat_kind == "group":
@@ -1274,7 +1283,8 @@ class WhatsAppBridgeService(BaseService, GroupEventsMixin, SlashCommandsMixin, R
         # WhatsApp-specific: outreach tools (trusted DMs and groups)
         if contact_id and (is_trusted or chat_kind == "group"):
             from server.services.whatsapp_outreach_tools import make_whatsapp_outreach_tools
-            tools.extend(make_whatsapp_outreach_tools(self.ctx, self, session_key))
+            tools.extend(make_whatsapp_outreach_tools(self.ctx, self, session_key,
+                                                      restricted=restricted))
 
         # Bob Events §1.5: proactive group send — autonomous wake-path turns
         # only (goal deadlines, reviser wakes, nudges), trusted only; each
@@ -1312,7 +1322,8 @@ class WhatsAppBridgeService(BaseService, GroupEventsMixin, SlashCommandsMixin, R
             if relay_on:
                 from server.services.member_relay import make_relay_tools
                 tools.extend(make_relay_tools(
-                    self.ctx, session_key, contact_id, flight=flight))
+                    self.ctx, session_key, contact_id, flight=flight,
+                    restricted=restricted))
             if (not relay_on) or is_owner:
                 from server.services.steering import make_steering_tools
                 tools.extend(make_steering_tools(
@@ -1423,7 +1434,8 @@ class WhatsAppBridgeService(BaseService, GroupEventsMixin, SlashCommandsMixin, R
             send_seq[0] += 1
             if media_path:
                 resolved = resolve_sendable_media(
-                    settings.harness.workspace_dir, media_path)
+                    settings.harness.workspace_dir, media_path,
+                    restricted=restricted)
                 if isinstance(resolved, str):
                     return resolved
                 prepared = await prepare_media(str(resolved))

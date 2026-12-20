@@ -47,6 +47,8 @@ def make_relay_tools(
     current_session_key: str,
     requester_contact_id: str | None,
     flight: dict | None = None,
+    *,
+    restricted: bool = False,
 ) -> list:
     """share_to_group — attached on human-initiated turns when the member
     relay is enabled (config whatsapp_bridge.member_relay_enabled /
@@ -119,7 +121,7 @@ def make_relay_tools(
                         "requester_contact_id": requester_contact_id,
                         "requester_name": requester_name,
                         **({"bg_task": bg} if bg else {})},
-            now=now, media_path=media_path)
+            now=now, media_path=media_path, restricted=restricted)
         if not result.get("ok"):
             return json.dumps({"ok": False,
                                "error": result.get("error", "delivery failed")})

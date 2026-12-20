@@ -194,7 +194,7 @@ async def test_trusted_get_session_messages_reads_any_session(seeded):
 async def test_build_common_tools_wires_current_session(seeded):
     from server.services.tool_registry import build_common_tools
 
-    tools = build_common_tools(seeded, session_key=GROUP_KEY, is_trusted=False, include_routines=False)
+    tools = build_common_tools(seeded, restricted=False, session_key=GROUP_KEY, is_trusted=False, include_routines=False)
     read = _tool(tools, "get_session_messages")
     result = json.loads(await read.handler())
     assert result["session_key"] == GROUP_KEY

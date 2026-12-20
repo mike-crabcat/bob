@@ -46,6 +46,58 @@ def _scan_skills(workspace_dir: Path) -> dict[str, float]:
     return mtimes
 
 
+def trusted_only_skills(workspace_dir: Path) -> dict[str, list[int]]:
+    """{skill_name: daemon ports} for skills whose frontmatter says
+    ``access: trusted`` (optional ``ports: 5000, 8791``). Untrusted sessions
+    can't load them, read their folders (API keys, caches) or reach their
+    ports — enforced in use_skill, the file tools and the bash/bg sandbox
+    (2026-12-20: an untrusted DM pulled the house cameras via bash because
+    "Mike only" lived in the skill's prose)."""
+    skills_dir = workspace_dir.expanduser() / "skills"
+    out: dict[str, list[int]] = {}
+    for name in _scan_skills(workspace_dir.expanduser()):
+        md = skills_dir / name / "skill.md"
+        if not md.is_file():
+            md = skills_dir / name / "SKILL.md"
+        try:
+            fm = _parse_frontmatter(md.read_text(encoding="utf-8"))
+        except OSError:
+            continue
+        if fm.get("access", "").strip().lower() == "trusted":
+            out[name] = [int(p) for p in re.split(r"[,\s]+", fm.get("ports", ""))
+                         if p.isdigit()]
+    return out
+
+
+# Always hidden from untrusted principals: every bg job's log (trusted
+# daemons' output included) — their own jobs' logs come via bg_logs.
+_ALWAYS_HIDDEN = (".bg",)
+
+
+def trusted_only_paths(workspace_dir: Path) -> set[str]:
+    """Workspace-relative paths an untrusted principal can't touch: each
+    ``access: trusted`` skill's folder, the extra data dirs it declares
+    (``paths: bobmerch``), and bg job logs."""
+    ws = workspace_dir.expanduser()
+    out: set[str] = set(_ALWAYS_HIDDEN)
+    for name in trusted_only_skills(ws):
+        out.add(f"skills/{name}")
+        md = ws / "skills" / name / "skill.md"
+        if not md.is_file():
+            md = ws / "skills" / name / "SKILL.md"
+        fm = _parse_frontmatter(md.read_text(encoding="utf-8"))
+        out.update(p.strip("/") for p in re.split(r"[,\s]+", fm.get("paths", ""))
+                   if p.strip("/") and ".." not in p)
+    return out
+
+
+def is_trusted_only_path(workspace_dir: Path, rel: Path) -> bool:
+    """True when workspace-relative ``rel`` sits under a trusted-only path."""
+    parts = rel.parts
+    return any(parts[:len(Path(h).parts)] == Path(h).parts
+               for h in trusted_only_paths(workspace_dir))
+
+
 _CLIP_CHARS = 170
 
 
@@ -113,9 +165,15 @@ def load_skills_index(workspace_dir: Path) -> str:
     return combined
 
 
-def load_skill(workspace_dir: Path, skill_name: str) -> str:
-    """Load a single skill's full instructions, prefixed with its directory path."""
+def load_skill(workspace_dir: Path, skill_name: str, *,
+               restricted: bool = False) -> str:
+    """Load a single skill's full instructions, prefixed with its directory path.
+    ``restricted`` (untrusted principal) refuses ``access: trusted`` skills."""
     workspace_dir = workspace_dir.expanduser()
+    if restricted and skill_name in trusted_only_skills(workspace_dir):
+        return (f"Error: skill '{skill_name}' is limited to trusted contacts — "
+                "the person you're talking to isn't one. Say so plainly; don't "
+                "work around it.")
     skill_dir = workspace_dir / "skills" / skill_name
     md = skill_dir / "skill.md"
     if not md.is_file():

@@ -30,7 +30,7 @@ def test_kwargs_handlers_accept_anything():
 
 async def test_real_write_routine_rejects_valid_from(ctx):
     tools = {t.name: t for t in build_common_tools(
-        ctx, session_key="agent:main:whatsapp:dm:61400000001", is_trusted=True)}
+        ctx, restricted=False, session_key="agent:main:whatsapp:dm:61400000001", is_trusted=True)}
     err = argument_error(tools["write_routine"].handler,
                          {"routine_yaml": "name: x", "valid_from": "2026-10-13"})
     assert err and "'valid_from'" in err and "routine_yaml" in err

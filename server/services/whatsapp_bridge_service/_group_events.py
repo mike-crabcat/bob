@@ -258,7 +258,9 @@ class GroupEventsMixin(_Host):
         from server.services.tool_registry import build_common_tools
         from server.services.group_tools import make_group_tools
 
-        tools = build_common_tools(self.ctx, session_key=session_key, is_trusted=is_trusted, contact_id=route["contact_id"] if route else None)
+        tools = build_common_tools(self.ctx, session_key=session_key, is_trusted=is_trusted,
+                                   contact_id=route["contact_id"] if route else None,
+                                   restricted=not is_trusted)
         tools.extend(make_group_tools(self.ctx, session_key=session_key))
 
         chat_id = group_jid
@@ -286,7 +288,8 @@ class GroupEventsMixin(_Host):
                 )
 
                 resolved = resolve_sendable_media(
-                    settings.harness.workspace_dir, media_path)
+                    settings.harness.workspace_dir, media_path,
+                    restricted=not is_trusted)
                 if isinstance(resolved, str):
                     return resolved
                 prepared = await prepare_media(str(resolved))

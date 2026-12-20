@@ -382,6 +382,7 @@ async def fire_routine(ctx: Any, routine: dict[str, Any]) -> None:
         tools = build_common_tools(
             ctx, session_key=session_key, is_trusted=is_trusted,
             contact_id=contact_id, include_routines=False,
+            restricted=False,   # owner-configured automation, no human sender
         )
 
         # Add channel-specific delivery tools

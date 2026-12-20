@@ -48,7 +48,7 @@ def _capture_delivery(monkeypatch):
     calls: list[dict] = []
 
     async def _fake(ctx, *, group_key, group_id, message, origin_session_key,
-                    idempotency_key, provenance, now, media_path=""):
+                    idempotency_key, provenance, now, media_path="", restricted=False):
         calls.append({"group_key": group_key, "group_id": group_id,
                       "message": message, "provenance": provenance,
                       "media_path": media_path,

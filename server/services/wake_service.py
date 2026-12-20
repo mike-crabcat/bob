@@ -180,7 +180,8 @@ async def room_inherited_tools(ctx: AppContext, session_key: str,
     out = []
     for t in build_common_tools(ctx, session_key=session_key,
                                 is_trusted=trusted, contact_id=contact_id,
-                                include_routines=False):
+                                include_routines=False,
+                                restricted=bool(contact_id) and not trusted):
         if t.name in have or t.name in _ROOM_WITHHELD_TOOLS:
             continue
         have.add(t.name)
@@ -271,7 +272,13 @@ async def _generic_wake_dispatch(
                 utility_tools = list(utility_tools) + goal_loop.make_loop_tools(
                     ctx, session_key)
 
-    tools = make_workspace_tools(ctx, session_key=session_key)
+    # Restricted when the room/utility acts for an untrusted contact; system
+    # utilities (no contact — frigate-watch, …) keep the full workspace.
+    _st_trusted, _st_contact = await _session_tool_principal(
+        ctx, session_key)
+    tools = make_workspace_tools(
+        ctx, session_key=session_key,
+        restricted=bool(_st_contact) and not _st_trusted)
     # Session tools (find/search history — the same search_session_messages
     # the chat path carries, 2026-09-18 consolidation: one tool, one name,
     # one habit) + the record-discipline note below.
@@ -283,8 +290,6 @@ async def _generic_wake_dispatch(
     # utility session to its own history only, which sent the census goal
     # routing through Mike's DM as a workaround (its completer had the
     # tool; the room didn't).
-    _st_trusted, _st_contact = await _session_tool_principal(
-        ctx, session_key)
     tools.extend(make_session_tools(
         ctx, session_key=session_key,
         is_trusted=_st_trusted, contact_id=_st_contact))

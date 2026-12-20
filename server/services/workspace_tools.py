@@ -256,12 +256,14 @@ def _check_command_safety(command: str, *, db_path: Path | None,
     return None
 
 
-def _resolve_path(ctx: AppContext, path: str) -> Path:
+def _resolve_path(ctx: AppContext, path: str, *, restricted: bool = False) -> Path:
     """Resolve a path against the workspace dir.
 
     Accepts both absolute and workspace-relative paths:
     - Absolute path: must be within the workspace, returned as-is after validation.
     - Relative path: resolved against workspace root (backward compatible).
+    ``restricted`` (untrusted principal) also refuses ``access: trusted``
+    skill folders — the same boundary the restricted bash sandbox draws.
     """
     workspace = ctx.settings.harness.workspace_dir.expanduser().resolve()
     parsed = Path(path)
@@ -272,18 +274,22 @@ def _resolve_path(ctx: AppContext, path: str) -> Path:
     # symlink inside the workspace pointing outside it passed.
     resolved = (parsed if parsed.is_absolute() else workspace / parsed).resolve()
     try:
-        resolved.relative_to(workspace)
+        rel = resolved.relative_to(workspace)
     except ValueError:
         raise ValueError(f"Path '{path}' is outside the workspace directory")
+    if restricted:
+        from server.services.skill_loader import is_trusted_only_path
+        if is_trusted_only_path(workspace, rel):
+            raise ValueError(f"Path '{path}' is limited to trusted contacts")
     return resolved
 
 
-def resolve_writable(ctx: AppContext, path: str) -> Path:
+def resolve_writable(ctx: AppContext, path: str, *, restricted: bool = False) -> Path:
     """``_resolve_path`` plus write-side refusals: the persona view
     (``self/``) is a read-only mirror of the repo bundle — edits there are
     discarded at boot and never reach the prompt, so writing it is always
     a mistake (persona changes go through git)."""
-    resolved = _resolve_path(ctx, path)
+    resolved = _resolve_path(ctx, path, restricted=restricted)
     workspace = ctx.settings.harness.workspace_dir.expanduser().resolve()
     rel = resolved.relative_to(workspace)
     if rel.parts and rel.parts[0] == "self":
@@ -359,7 +365,8 @@ def _inline_sleep_seconds(command: str) -> float | None:
         return None
 
 
-def make_workspace_tools(ctx: AppContext, *, session_key: str | None = None):
+def make_workspace_tools(ctx: AppContext, *, session_key: str | None = None,
+                         restricted: bool = False):
     """Create workspace tools bound to the given context.
 
     If session_key is provided, also includes an update_agenda tool.
@@ -454,20 +461,26 @@ def make_workspace_tools(ctx: AppContext, *, session_key: str | None = None):
                 "inside single quotes ('\\'' is wrong); for prose arguments with "
                 "apostrophes, write the text to a file and pass it by path "
                 "(e.g. --prompt-file), or use a quoted heredoc.")
-        logger.info("bash: %s", command)
+        if restricted and not _bs.active():
+            # The restricted boundary is the kernel sandbox; the regex
+            # filter alone can't hold it — fail closed.
+            return ("Error: bash is unavailable in this conversation (the "
+                    "person you're talking to isn't a trusted contact and the "
+                    "kernel sandbox is off).")
+        logger.info("bash%s: %s", " (restricted)" if restricted else "", command)
         venv_dir = settings.harness.venv_dir.expanduser()
         # Kernel sandbox (BOB_BASH_SANDBOX=landlock): the child is
         # Landlock-restricted to the workspace policy; unchanged when off.
         from server.services import bash_sandbox
         proc = await asyncio.create_subprocess_exec(
-            *bash_sandbox.bash_argv(command, settings),
+            *bash_sandbox.bash_argv(command, settings, restricted=restricted),
             cwd=str(workspace),
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             env=bash_sandbox.clean_env(
                 build_skill_env(workspace_dir=str(workspace), venv_dir=str(venv_dir)),
-                settings),
+                settings, restricted=restricted),
         )
         turn_cap = TURN_BASH_TIMEOUT.get()
         timeout = min(_BASH_TIMEOUT_SECONDS, turn_cap) if turn_cap else _BASH_TIMEOUT_SECONDS
@@ -520,7 +533,7 @@ def make_workspace_tools(ctx: AppContext, *, session_key: str | None = None):
         path: str,
     ) -> ImageInjection:
         """Load an image from the workspace so you can see and analyze it. Supports PNG, JPG, GIF, WebP, and BMP; for MP4/MOV/M4V videos the first frame is shown. Path can be absolute (within workspace) or relative to workspace root. When comparing several images, note what each shows as you view it — older images in a long turn are elided from context."""
-        resolved = _resolve_path(ctx, path)
+        resolved = _resolve_path(ctx, path, restricted=restricted)
         if not resolved.is_file():
             return ImageInjection(text=f"Error: '{path}' is not a file", data_url="")
         # Loop guard (2026-10-09: a 5-photo comparison re-read the same
@@ -573,7 +586,8 @@ def make_workspace_tools(ctx: AppContext, *, session_key: str | None = None):
         """Load the full instructions for a skill by name. Returns the skill's instructions
         and the path to its directory so you can run its scripts via bash with correct paths."""
         from server.services.skill_loader import load_skill
-        return load_skill(ctx.settings.harness.workspace_dir, skill_name)
+        return load_skill(ctx.settings.harness.workspace_dir, skill_name,
+                          restricted=restricted)
 
     # One native-video injection per tool set (≈ per turn): closure state,
     # since make_workspace_tools is built per dispatch.
@@ -588,7 +602,7 @@ def make_workspace_tools(ctx: AppContext, *, session_key: str | None = None):
         a frame. Keep clips small and short (≤20MB; transcode long or high-res
         video down first, e.g. ffmpeg -vf scale=854:-2,fps=5 -t 120 -crf 30).
         One video per turn; use read_image for stills and frame sequences."""
-        resolved = _resolve_path(ctx, path)
+        resolved = _resolve_path(ctx, path, restricted=restricted)
         if not resolved.is_file():
             return f"Error: '{path}' is not a file"
         mime = _VIDEO_MIME.get(resolved.suffix.lower())
@@ -621,7 +635,7 @@ def make_workspace_tools(ctx: AppContext, *, session_key: str | None = None):
 
     from server.services.file_tools import file_tools_enabled, make_file_tools
     if file_tools_enabled():
-        tools.extend(make_file_tools(ctx))
+        tools.extend(make_file_tools(ctx, restricted=restricted))
 
     if session_key:
         @tool

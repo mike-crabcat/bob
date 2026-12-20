@@ -19,7 +19,8 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def make_subagent_tools(ctx: AppContext, session_key: str, *, is_trusted: bool = True) -> list:
+def make_subagent_tools(ctx: AppContext, session_key: str, *, is_trusted: bool = True,
+                        restricted: bool = False) -> list:
     """Create subagent management tools for a session.
 
     Trusted sessions get the full toolbox. Untrusted sessions (group chats,
@@ -173,7 +174,7 @@ def make_subagent_tools(ctx: AppContext, session_key: str, *, is_trusted: bool =
 
         result = await start_bg_job(
             ctx, session_key, command, is_trusted=is_trusted,
-            name=name, description=description)
+            restricted=restricted, name=name, description=description)
         if result.get("ok"):
             from server.services.goal_links import link_mechanism
             note = await link_mechanism(

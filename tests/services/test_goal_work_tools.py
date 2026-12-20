@@ -118,7 +118,7 @@ async def test_registry_attaches_each_name_once(ctx):
     from server.services.tool_registry import build_common_tools
     for trusted, key, want_schedule in ((True, DM, True), (False, GROUP, False),
                                         (False, DM, False)):
-        tools = build_common_tools(ctx, session_key=key, is_trusted=trusted)
+        tools = build_common_tools(ctx, restricted=False, session_key=key, is_trusted=trusted)
         names = [t.name for t in tools]
         assert len(names) == len(set(names)), "duplicate tool names"
         assert "add_goal" in names and "task_register" not in names

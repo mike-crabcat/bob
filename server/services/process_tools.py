@@ -353,14 +353,22 @@ async def _start_core(
     wake: bool, ttl_seconds: int, parent_session_key: str, source: str,
     keep_alive: bool = False,
     revive_attempts: int = 0,
+    restricted: bool = False,
 ) -> tuple[int | None, str]:
     """Validate + spawn + insert the bg_jobs row. Returns (row_id, message);
-    row_id is None on failure with the message explaining why."""
+    row_id is None on failure with the message explaining why.
+    ``restricted`` (untrusted principal) runs the job inside the restricted
+    kernel sandbox — bg jobs otherwise run unsandboxed via systemd-run."""
     if not _NAME_RE.fullmatch(name):
         return None, (
             f"Error: invalid name {name!r} — use lowercase letters, digits, "
             "dot, dash, underscore (max 64 chars)"
         )
+    from server.services import bash_sandbox
+    # A stored jailed job (revive / bg_restart) stays jailed: check its inner
+    # command like a fresh one and re-wrap it with today's policy below.
+    if (inner := bash_sandbox.unwrap_restricted(command)) is not None:
+        command, restricted = inner, True
     violation = _check_command_safety(
         command,
         db_path=ctx.settings.db_path,
@@ -389,6 +397,12 @@ async def _start_core(
             "backslash does not escape apostrophes in single quotes; use a "
             "heredoc or --prompt-file for prose"
         )
+
+    if restricted:
+        if not bash_sandbox.active():
+            return None, ("Error: background jobs are unavailable in this "
+                          "conversation (untrusted contact, kernel sandbox off).")
+        command = bash_sandbox.restricted_shell_command(command, ctx.settings)
 
     repo = BgJobsRepository(ctx.db)
     existing = await repo.get_running_by_name(name)
@@ -455,7 +469,7 @@ async def _start_core(
 
 async def start_bg_job(
     ctx: AppContext, session_key: str, command: str, *, is_trusted: bool = True,
-    name: str = "", description: str = "",
+    restricted: bool = False, name: str = "", description: str = "",
 ) -> dict:
     """The engine behind run_bg_process: a uniquely-named wake job with no
     wall-clock cap for trusted sessions (mandatory RuntimeMaxSec TTL for
@@ -467,7 +481,7 @@ async def start_bg_job(
     job_id, message = await _start_core(
         ctx, name=name, command=command, description=description,
         wake=True, ttl_seconds=ttl, parent_session_key=session_key,
-        source="run_bg_process",
+        source="run_bg_process", restricted=restricted,
     )
     if job_id is None:
         return {"ok": False, "error": message.removeprefix("Error: ")}
@@ -827,12 +841,25 @@ async def import_legacy_registry(ctx: AppContext) -> tuple[int, int]:
 # tools
 # --------------------------------------------------------------------------- #
 
-def make_process_tools(ctx: AppContext, session_key: str = ""):
+def make_process_tools(ctx: AppContext, session_key: str = "", *,
+                       restricted: bool = False):
     """Create the bg_* background-process tools bound to the given context.
 
     session_key binds wake jobs (bg_start wake=True) to the conversation
-    that started them — that's who gets woken on exit.
+    that started them — that's who gets woken on exit. ``restricted``
+    (untrusted principal): jobs run in the restricted kernel sandbox, and
+    logs/stop/restart reach only this conversation's own jobs (not the
+    daemons other skills depend on).
     """
+
+    async def _not_ours(name: str) -> str | None:
+        if not restricted:
+            return None
+        row = await BgJobsRepository(ctx.db).latest_by_name(name)
+        if row is None or row.get("parent_session_key") == session_key:
+            return None
+        return (f"Error: {name} wasn't started from this conversation — "
+                "only its own background jobs are available here.")
 
     @tool
     async def bg_start(
@@ -872,7 +899,7 @@ def make_process_tools(ctx: AppContext, session_key: str = ""):
         job_id, message = await _start_core(
             ctx, name=name, command=command, description=description,
             wake=wake, ttl_seconds=ttl, parent_session_key=session_key,
-            source="bg_start", keep_alive=keep_alive,
+            source="bg_start", keep_alive=keep_alive, restricted=restricted,
         )
         if job_id:
             from server.services.goal_links import link_mechanism
@@ -951,6 +978,8 @@ def make_process_tools(ctx: AppContext, session_key: str = ""):
             return "Error: lines must be between 1 and 500."
         if not _NAME_RE.fullmatch(name):
             return "Error: invalid name."
+        if refusal := await _not_ours(name):
+            return refusal
         path = _log_path(ctx, name)
         return _tail_file(path, lines) or "(log is empty)"
 
@@ -962,6 +991,8 @@ def make_process_tools(ctx: AppContext, session_key: str = ""):
         conversation asking for the stop already knows."""
         if not _NAME_RE.fullmatch(name):
             return "Error: invalid name."
+        if refusal := await _not_ours(name):
+            return refusal
         repo = BgJobsRepository(ctx.db)
         row = await repo.get_running_by_name(name)
         if row is None:
@@ -983,6 +1014,8 @@ def make_process_tools(ctx: AppContext, session_key: str = ""):
         unless they were wake jobs (wake flag is preserved)."""
         if not _NAME_RE.fullmatch(name):
             return "Error: invalid name."
+        if refusal := await _not_ours(name):
+            return refusal
         repo = BgJobsRepository(ctx.db)
         row = await repo.get_running_by_name(name)
         stored_command = stored_desc = stored_wake = None

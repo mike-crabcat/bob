@@ -110,18 +110,18 @@ async def test_registry_gives_untrusted_sessions_subagent_tools(ctx):
     ctx.settings.harness.skill_dev_enabled = True
     try:
         names = {t.name for t in build_common_tools(
-            ctx, session_key=GROUP_KEY, is_trusted=False, include_routines=False)}
+            ctx, restricted=False, session_key=GROUP_KEY, is_trusted=False, include_routines=False)}
         assert "create_subagent" in names
         assert "message_subagent" not in names
 
         trusted_names = {t.name for t in build_common_tools(
-            ctx, session_key=DM_KEY, is_trusted=True, include_routines=False)}
+            ctx, restricted=False, session_key=DM_KEY, is_trusted=True, include_routines=False)}
         assert "message_subagent" in trusted_names
     finally:
         ctx.settings.harness.skill_dev_enabled = False
 
     off_names = {t.name for t in build_common_tools(
-        ctx, session_key=DM_KEY, is_trusted=True, include_routines=False)}
+        ctx, restricted=False, session_key=DM_KEY, is_trusted=True, include_routines=False)}
     assert "create_subagent" not in off_names
 
 

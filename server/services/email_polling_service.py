@@ -856,7 +856,7 @@ class EmailPollingService(BaseService):
         )
         tools.extend(build_common_tools(
             self.ctx, session_key=session_key, is_trusted=is_trusted,
-            contact_id=contact_id))
+            contact_id=contact_id, restricted=not is_trusted))
         # Goal/promise tools ride build_common_tools; approvals stay
         # trusted-only.
         if is_trusted:

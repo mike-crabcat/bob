@@ -178,7 +178,7 @@ def test_format_routine_now_uses_routine_tz_not_ambient_utc():
 def test_build_common_tools_excludes_routine_tools_when_disabled(ctx):
     from server.services.tool_registry import build_common_tools
 
-    tools = build_common_tools(ctx, session_key="agent:main:test:x:x", include_routines=False)
+    tools = build_common_tools(ctx, restricted=False, session_key="agent:main:test:x:x", include_routines=False)
     names = {t.name for t in tools}
     assert "read_routine" not in names
     assert "write_routine" not in names
@@ -188,7 +188,7 @@ def test_build_common_tools_excludes_routine_tools_when_disabled(ctx):
 def test_build_common_tools_includes_routine_tools_by_default(ctx):
     from server.services.tool_registry import build_common_tools
 
-    tools = build_common_tools(ctx, session_key="agent:main:test:x:x")
+    tools = build_common_tools(ctx, restricted=False, session_key="agent:main:test:x:x")
     names = {t.name for t in tools}
     assert "read_routine" in names
     assert "write_routine" in names

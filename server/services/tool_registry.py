@@ -38,6 +38,7 @@ def build_common_tools(
     *,
     session_key: str,
     is_trusted: bool = False,
+    restricted: bool,
     contact_id: str | None = None,
     include_routines: bool = True,
 ) -> list[Tool]:
@@ -46,6 +47,13 @@ def build_common_tools(
     Returns core tools (workspace, memory, docs, changelog, email_send)
     plus conditional tools based on trust level and config (contact, phone,
     reflection, delegation). Deduplicates by tool name.
+
+    ``restricted`` is required — every caller decides whether its principal
+    is untrusted: then workspace/file/bash/bg tools can't reach skills marked
+    ``access: trusted`` (their folders, ports, media) and bg jobs run in the
+    restricted kernel sandbox. Kept separate from ``is_trusted`` because
+    system turns (routines, group wakes) are untrusted-by-default yet act
+    for the owner.
 
     Set ``include_routines=False`` for routine dispatch: a routine prompt
     tends to drift toward editing routines (read_routine/write_routine)
@@ -62,8 +70,8 @@ def build_common_tools(
                 seen.add(t.name)
 
     # Core tools — available in every session
-    _extend(make_workspace_tools(ctx, session_key=session_key))
-    _extend(make_process_tools(ctx, session_key=session_key))
+    _extend(make_workspace_tools(ctx, session_key=session_key, restricted=restricted))
+    _extend(make_process_tools(ctx, session_key=session_key, restricted=restricted))
     _extend(make_memory_tools(ctx, session_key=session_key))
     _extend(make_docs_tools(ctx, session_key=session_key))
     _extend(make_changelog_tools(ctx, session_key=session_key))
@@ -111,7 +119,8 @@ def build_common_tools(
     # script-only create_subagent (enforced in make_subagent_tools);
     # claude/local/openai_voice (LLM spend, phone calls) stay trusted-only.
     if ctx.settings.harness.skill_dev_enabled:
-        _extend(make_subagent_tools(ctx, session_key, is_trusted=is_trusted))
+        _extend(make_subagent_tools(ctx, session_key, is_trusted=is_trusted,
+                                    restricted=restricted))
 
     # Phone subsystem — adds contact + phone tools when enabled.
     # create_contact stays trust-gated here too: phone-enabled untrusted

@@ -25,6 +25,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import shlex
 import subprocess
 from functools import lru_cache
 from pathlib import Path
@@ -62,6 +63,9 @@ _DEFAULT_PORTS = (80, 443, 9223, 9222, 8460, 8791, 8017, 8787, 8788,
 # Private scratch dir, exported as TMPDIR — shared /tmp holds other
 # processes' files (agent transcripts, eval worlds), so it isn't granted.
 SANDBOX_TMP = Path("/tmp/bob-sandbox")
+# Untrusted principals get their own: the shared one holds trusted turns'
+# output (2026-12-20: live camera frames landed in /tmp/bob-sandbox).
+SANDBOX_TMP_RESTRICTED = Path("/tmp/bob-sandbox-restricted")
 
 # Env the sandboxed shell gets. Everything else is dropped: config.py
 # loads ~/config/.env into os.environ, so the old inherit-everything env
@@ -73,6 +77,8 @@ _ENV_KEEP = (
     "OPENAI_API_KEY", "OPENAI_BASE_URL", "AGENTMAIL_API_KEY",
     "GOOGLE_PLACES_API_KEY", "GIPHY_API_KEY",
 )
+
+_ENV_TRUSTED_ONLY = ("AGENTMAIL_API_KEY",)
 
 
 def mode() -> str:
@@ -102,16 +108,55 @@ def _extra(env_key: str) -> list[str]:
     return [p for p in os.getenv(env_key, "").split(":") if p.strip()]
 
 
-def policy(settings: Any) -> dict[str, Any]:
+def _restricted_workspace(workspace: Path, hidden: set[str]) -> tuple[list[str], list[str]]:
+    """(rw grants, list-only dirs) for an untrusted principal: every
+    workspace entry except the trusted-only paths (skill_loader.
+    trusted_only_paths). Landlock only allows, so a dir that contains a
+    hidden path is split into its children and itself made list-only (no
+    new files at that level); symlinked entries are never granted (they
+    could point outside or into a hidden path)."""
+    rw: list[str] = []
+    listed: list[str] = []
+
+    def walk(d: Path, rel: str) -> None:
+        listed.append(str(d))
+        for entry in sorted(d.iterdir()):
+            sub = f"{rel}{entry.name}"
+            if entry.is_symlink() or sub in hidden:
+                continue
+            if entry.is_dir() and any(h.startswith(sub + "/") for h in hidden):
+                walk(entry, sub + "/")
+            else:
+                rw.append(str(entry))
+
+    walk(workspace, "")
+    return rw, listed
+
+
+def policy(settings: Any, *, restricted: bool = False) -> dict[str, Any]:
+    """The Landlock policy. ``restricted`` is the untrusted-principal
+    variant: ``access: trusted`` skill folders unreadable, their daemon
+    ports unreachable, and a private TMPDIR."""
     home = Path.home()
-    workspace = str(settings.harness.workspace_dir.expanduser().resolve())
+    ws = settings.harness.workspace_dir.expanduser().resolve()
+    workspace = str(ws)
     venv = str(settings.harness.venv_dir.expanduser())
-    rw = [workspace, venv, str(SANDBOX_TMP), *_RW_DEVICES,
+    hidden: dict[str, list[int]] = {}
+    ws_grants, listed = [workspace], []
+    if restricted:
+        from server.services.skill_loader import trusted_only_paths, trusted_only_skills
+        hidden = trusted_only_skills(ws)
+        ws_grants, listed = _restricted_workspace(ws, trusted_only_paths(ws))
+    tmp = SANDBOX_TMP_RESTRICTED if restricted else SANDBOX_TMP
+    # The shared venv runs trusted code too — untrusted shells can use it,
+    # not plant packages in it.
+    rw = [*ws_grants, *([] if restricted else [venv]), str(tmp), *_RW_DEVICES,
           *_extra("BOB_BASH_SANDBOX_RW")]
     # Machine-specific read-only extras (e.g. the workspace docs symlink
     # targets) ride BOB_BASH_SANDBOX_RO="/a:/b". Workspace symlink targets
     # are NEVER auto-granted — Bob could plant one pointing at ~/config.
     ro = [*_RO_SYSTEM,
+          *([venv] if restricted else []),
           str(home / ".local" / "bin"),
           str(home / ".local" / "share" / "claude"),
           str(home / ".gitconfig"),
@@ -120,35 +165,73 @@ def policy(settings: Any) -> dict[str, Any]:
     ports = ([int(p) for p in raw_ports.split(",") if p.strip().isdigit()]
              if raw_ports.strip() else list(_DEFAULT_PORTS))
     own = int(getattr(settings, "port", 8420) or 8420)
-    ports = sorted({p for p in ports if p != own})
-    return {"rw": rw, "ro": ro, "tcp_connect": ports, "scope": True,
-            "seccomp": True}
+    closed = {p for ps in hidden.values() for p in ps}
+    ports = sorted({p for p in ports if p != own and p not in closed})
+    out: dict[str, Any] = {"rw": rw, "ro": ro, "tcp_connect": ports,
+                           "scope": True, "seccomp": True}
+    if restricted:
+        out["list"] = listed
+    return out
 
 
-def wrap(argv: list[str], settings: Any) -> list[str]:
+def wrap(argv: list[str], settings: Any, *, restricted: bool = False) -> list[str]:
     """argv for a sandboxed exec, or argv unchanged when not active."""
     if not active():
         return argv
-    SANDBOX_TMP.mkdir(mode=0o700, exist_ok=True)
+    tmp = SANDBOX_TMP_RESTRICTED if restricted else SANDBOX_TMP
+    tmp.mkdir(mode=0o700, exist_ok=True)
     return [LAUNCHER_PYTHON, "-I", "-S", str(LAUNCHER),
-            "--policy", json.dumps(policy(settings)), "--", *argv]
+            "--policy", json.dumps(policy(settings, restricted=restricted)),
+            "--", *argv]
 
 
-def bash_argv(command: str, settings: Any) -> list[str]:
+def bash_argv(command: str, settings: Any, *, restricted: bool = False) -> list[str]:
     """The bash tool's argv: sandboxed shells skip rc files (~/.bashrc is
     outside the policy — every call would warn)."""
     if active():
-        return wrap(["bash", "--norc", "--noprofile", "-c", command], settings)
+        return wrap(["bash", "--norc", "--noprofile", "-c", command], settings,
+                    restricted=restricted)
     return ["bash", "-c", command]
 
 
-def clean_env(env: dict[str, str], settings: Any) -> dict[str, str]:
+def restricted_shell_command(command: str, settings: Any) -> str:
+    """A shell command string that runs ``command`` under the restricted
+    policy — for bg jobs, which otherwise run outside the sandbox. Stored as
+    the job's command, so keep-alive revives and bg_restart stay jailed
+    (the private TMPDIR is recreated first: /tmp is wiped at reboot)."""
+    tmp = shlex.quote(str(SANDBOX_TMP_RESTRICTED))
+    env = ["env", *(f"-u{k}" for k in _ENV_TRUSTED_ONLY), f"TMPDIR={SANDBOX_TMP_RESTRICTED}"]
+    return (f"mkdir -p -m 700 {tmp} && exec {shlex.join(env)} "
+            + shlex.join(bash_argv(command, settings, restricted=True)))
+
+
+def unwrap_restricted(command: str) -> str | None:
+    """The inner command of one wrapped by ``restricted_shell_command`` (a
+    stored jailed bg job), else None. Callers re-check and re-wrap the inner
+    command with a freshly built policy — the stored policy JSON is never
+    trusted, so a hand-made "wrapper" can't smuggle in a wider grant."""
+    if not command.startswith(f"mkdir -p -m 700 {SANDBOX_TMP_RESTRICTED} && exec env "):
+        return None
+    try:
+        parts = shlex.split(command)
+    except ValueError:
+        return None
+    if len(parts) < 2 or parts[-2] != "-c":
+        return None
+    return parts[-1]
+
+
+def clean_env(env: dict[str, str], settings: Any, *,
+              restricted: bool = False) -> dict[str, str]:
     """Allowlist-only env for a sandboxed shell; unchanged when inactive.
-    Caches/config are redirected into the workspace (HOME's are denied)."""
+    Caches/config are redirected into the workspace (HOME's are denied).
+    Restricted shells also lose Bob's mailbox key (his email holds the
+    owner's correspondence) and get a private TMPDIR."""
     if not active():
         return env
     workspace = settings.harness.workspace_dir.expanduser().resolve()
-    out = {k: env[k] for k in _ENV_KEEP if env.get(k)}
+    out = {k: env[k] for k in _ENV_KEEP if env.get(k)
+           and not (restricted and k in _ENV_TRUSTED_ONLY)}
     # A fixed PATH, not the service's: bob.service runs under `uv run`, so
     # its PATH leads with the repo .venv (ungranted) — python3 would resolve
     # there and die. Skill venv first, then the granted toolchain dirs.
@@ -162,7 +245,7 @@ def clean_env(env: dict[str, str], settings: Any) -> dict[str, str]:
         "PATH": ":".join(path),
         "HOME": str(Path.home()),
         "SHELL": "/bin/bash",
-        "TMPDIR": str(SANDBOX_TMP),
+        "TMPDIR": str(SANDBOX_TMP_RESTRICTED if restricted else SANDBOX_TMP),
         "XDG_CACHE_HOME": str(workspace / ".cache"),
         "XDG_CONFIG_HOME": str(workspace / ".config"),
         "PIP_CACHE_DIR": str(workspace / ".cache" / "pip"),

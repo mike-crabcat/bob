@@ -79,7 +79,8 @@ async def _ground_truth(ctx: Any) -> dict[str, Any]:
     try:
         from server.services.tool_registry import build_common_tools
         tools = build_common_tools(ctx, session_key="agent:main:whatsapp:dm:0",
-                                   is_trusted=True, contact_id=None)
+                                   is_trusted=True, contact_id=None,
+                                   restricted=False)
         out["tools"] = sorted({t.name for t in tools})
     except Exception:
         logger.warning("self-curation: tool list unavailable", exc_info=True)

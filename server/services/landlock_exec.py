@@ -9,7 +9,7 @@ stays unconfined. Landlock is unprivileged (no namespaces, so AppArmor's
 userns restriction doesn't apply) and irrevocable for every descendant.
 
 Policy JSON:
-    {"rw": [paths], "ro": [paths], "tcp_connect": [ports] | null,
+    {"rw": [paths], "ro": [paths], "list": [dirs], "tcp_connect": [ports] | null,
      "scope": true}
 - rw/ro: path-beneath grants; missing paths are skipped (bind-try).
   Everything not granted is denied (EACCES).
@@ -118,6 +118,8 @@ def apply(policy: dict) -> int:
 
     for p in policy.get("ro") or []:
         grant(p, ro)
+    for p in policy.get("list") or []:   # directory listing only, no contents
+        grant(p, _READ_DIR)
     for p in policy.get("rw") or []:
         grant(p, fs)
     if net:

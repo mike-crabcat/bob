@@ -53,6 +53,7 @@ async def _deliver_group_send(
     provenance: dict[str, Any],
     now: float,
     media_path: str = "",
+    restricted: bool = False,
 ) -> dict[str, Any]:
     """The single group-send primitive: emit the whatsapp_send /
     whatsapp_send_media effect, consume the per-group rate-limit slot, mirror
@@ -67,7 +68,7 @@ async def _deliver_group_send(
             prepare_media, resolve_sendable_media,
         )
         resolved = resolve_sendable_media(
-            ctx.settings.harness.workspace_dir, media_path)
+            ctx.settings.harness.workspace_dir, media_path, restricted=restricted)
         if isinstance(resolved, str):
             return {"ok": False, "error": resolved}
         prepared_media = await prepare_media(str(resolved))
@@ -214,6 +215,8 @@ def make_whatsapp_outreach_tools(
     ctx: AppContext,
     wa_service: WhatsAppBridgeService,
     current_session_key: str,
+    *,
+    restricted: bool = False,
 ) -> list:
     """Create outreach tools for a WhatsApp DM session.
 
@@ -292,12 +295,11 @@ def make_whatsapp_outreach_tools(
         jid = _phone_to_jid(phone)
         if media_path:
             from server.services.whatsapp_bridge_service import prepare_media
-            workspace = ctx.settings.harness.workspace_dir.expanduser().resolve()
-            resolved = (workspace / media_path).resolve()
-            if not str(resolved).startswith(str(workspace)):
-                return json.dumps({"ok": False, "error": "Media path escapes workspace"})
-            if not resolved.is_file():
-                return json.dumps({"ok": False, "error": f"Media file not found: {media_path}"})
+            from server.services.whatsapp_bridge_service._media import resolve_sendable_media
+            resolved = resolve_sendable_media(
+                ctx.settings.harness.workspace_dir, media_path, restricted=restricted)
+            if isinstance(resolved, str):
+                return json.dumps({"ok": False, "error": resolved})
             prepared = await prepare_media(str(resolved))
             if prepared is None:
                 return json.dumps({"ok": False, "error": "Failed to prepare media for sending"})
