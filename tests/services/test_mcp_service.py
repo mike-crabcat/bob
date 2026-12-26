@@ -1,16 +1,23 @@
 """McpManager unit tests: cache→Tool conversion, caps/filters, handler
-wrapper, make_mcp_tools scoping — all without the mcp SDK or any server."""
+wrapper, make_mcp_tools scoping — all without any server."""
 
 from __future__ import annotations
 
 import asyncio
+import base64
+import io
 from types import SimpleNamespace
+
+from mcp.types import CallToolResult, ImageContent, TextContent
+from PIL import Image
 
 from server.config import Settings
 from server.repositories.mcp import McpServerRepository
 from server.services.mcp_service import (
     McpManager, ServerToolCache, _truncate_output, make_mcp_tools,
 )
+from server.services.openai_service import _tool_result_messages
+from server.services.tools import ImageInjection
 
 
 def _manager(settings: Settings | None = None, db=None) -> McpManager:
@@ -186,7 +193,7 @@ async def test_flatten_result_text_structured_error():
     manager = _manager()
 
     text_block = SimpleNamespace(text="hello")
-    image_block = SimpleNamespace(type="image")  # no .text
+    image_block = SimpleNamespace(type="audio")  # no .text
     result = SimpleNamespace(content=[text_block, image_block],
                              isError=False, structuredContent={"k": 1})
     out = manager._flatten_result(result)
@@ -196,6 +203,59 @@ async def test_flatten_result_text_structured_error():
     err = SimpleNamespace(content=[text_block], isError=True,
                           structuredContent=None)
     assert manager._flatten_result(err).startswith("Error:")
+
+
+def _picture(size=(8, 8), fmt="JPEG") -> str:
+    buf = io.BytesIO()
+    Image.new("RGB", size, "red").save(buf, format=fmt)
+    return base64.b64encode(buf.getvalue()).decode()
+
+
+def _image_block(data: str, mime: str = "image/jpeg") -> ImageContent:
+    return ImageContent(type="image", data=data, mime_type=mime)
+
+
+def test_flatten_result_keeps_images_in_order():
+    first, second = _picture(), _picture(fmt="PNG")
+    out = _manager()._flatten_result(CallToolResult(content=[
+        TextContent(type="text", text="Driveway"), _image_block(first),
+        # wrong MIME claim: the bytes decide
+        TextContent(type="text", text="Doorbell"), _image_block(second),
+    ]))
+    assert isinstance(out, ImageInjection)
+    assert out.text == "Driveway\n[image 1]\nDoorbell\n[image 2]"
+    assert out.data_url == f"data:image/jpeg;base64,{first}"
+    assert out.more_data_urls == (f"data:image/png;base64,{second}",)
+    rows = _tool_result_messages(out, "c1", video_supported=False)
+    assert [p["type"] for p in rows[0]["output"]] == [
+        "input_text", "input_image", "input_image"]
+
+
+def test_flatten_result_shrinks_large_images():
+    out = _manager()._flatten_result(CallToolResult(
+        content=[_image_block(_picture((3840, 2160)))]))
+    assert isinstance(out, ImageInjection)
+    raw = base64.b64decode(out.data_url.split(",", 1)[1])
+    assert Image.open(io.BytesIO(raw)).size == (2048, 1152)
+
+
+def test_flatten_result_survives_bad_and_excess_images():
+    manager = _manager()
+    bad = base64.b64encode(b"not a picture").decode()
+    out = manager._flatten_result(CallToolResult(content=[_image_block(bad)]))
+    assert out == "[image omitted: could not be read]"
+
+    many = manager._flatten_result(CallToolResult(
+        content=[_image_block(_picture()) for _ in range(8)]))
+    assert isinstance(many, ImageInjection)
+    assert len(many.more_data_urls) == 5
+    assert many.text.count("[image omitted") == 2
+
+
+def test_flatten_result_marks_sdk_errors():
+    out = _manager()._flatten_result(CallToolResult(
+        content=[TextContent(type="text", text="camera offline")], is_error=True))
+    assert out == "Error: camera offline"
 
 
 async def test_truncate_output_shape():

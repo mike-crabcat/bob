@@ -81,6 +81,36 @@ def _is_image_user_block(item: dict[str, Any]) -> bool:
     )
 
 
+# Stands in for a tool's picture wherever a turn is stored. Pictures can be
+# private (home cameras) and are large: one used to push the whole trace past
+# _WHOLE_TRACE_CAP, losing every tool call of the turn from replay.
+IMAGE_NOT_KEPT = ("[image not kept in history — call the tool again if you "
+                  "need to see it]")
+
+
+def _without_tool_images(items: list[Any]) -> list[Any]:
+    """Copy of ``items`` with images in tool outputs swapped for a text stub.
+
+    For stored copies only (call log, replay trace); the live request keeps
+    its images. Images in user messages are left alone."""
+    out: list[Any] = []
+    for item in items:
+        if (isinstance(item, dict)
+                and item.get("type") == "function_call_output"
+                and isinstance(item.get("output"), list)):
+            item = {**item, "output": [
+                {"type": "input_text", "text": IMAGE_NOT_KEPT}
+                if isinstance(p, dict) and p.get("type") == "input_image" else p
+                for p in item["output"]]}
+        out.append(item)
+    return out
+
+
+def _messages_log_json(messages: list[Any]) -> str:
+    """Serialize a turn's messages for llm_call_log."""
+    return json.dumps(_sanitize_for_json(_without_tool_images(messages)))
+
+
 def _cap_item(item: dict[str, Any]) -> dict[str, Any]:
     """Return a copy of item with oversized string fields truncated."""
     t = item.get("type")
@@ -104,7 +134,10 @@ def _summarize_call(fc: dict[str, Any], fco: dict[str, Any]) -> str:
         args = {}
     arg_parts = [f"{k}={_truncate_str(v, 80)}" for k, v in args.items()]
     args_preview = ", ".join(arg_parts)
-    out_preview = _truncate_str(fco.get("output", ""), 80)
+    out = fco.get("output", "")
+    if isinstance(out, list):
+        out = " ".join(p.get("text", "") for p in out if isinstance(p, dict))
+    out_preview = _truncate_str(out, 80)
     return f"{name}({args_preview}) → {out_preview}"
 
 
@@ -115,7 +148,7 @@ def _build_tool_trace(new_items: list[Any]) -> dict[str, Any] | None:
     pure text reply with no tool work worth replaying).
     """
     filtered: list[dict[str, Any]] = []
-    for item in new_items:
+    for item in _without_tool_images(new_items):
         if not isinstance(item, dict):
             continue
         if _is_image_user_block(item):
@@ -775,7 +808,7 @@ class LLMDispatchService(BaseService):
             provider=provider, model=resolved_model,
             call_category=call_category, session_key=session_key,
             system_prompt=system_prompt, user_message=user_message,
-            messages_json=json.dumps(_sanitize_for_json(messages)),
+            messages_json=_messages_log_json(messages),
             tools_json=tools_json,
             status="running",
             project_id=project_id, task_id=task_id,
@@ -801,7 +834,7 @@ class LLMDispatchService(BaseService):
 
             async def _on_iteration(msgs: list[dict[str, Any]]) -> None:
                 await _record_log(self.db, log_id=log_id,
-                    messages_json=json.dumps(_sanitize_for_json(msgs)),
+                    messages_json=_messages_log_json(msgs),
                     status="running",
                 )
                 if on_iteration is not None:
@@ -869,7 +902,7 @@ class LLMDispatchService(BaseService):
                 completion_tokens=stream_result.completion_tokens,
                 total_tokens=stream_result.total_tokens,
                 cached_tokens=stream_result.cached_tokens,
-                messages_json=json.dumps(_sanitize_for_json(messages)),
+                messages_json=_messages_log_json(messages),
                 generation_id=call_meta.get("generation_id"),
                 status="completed",
                 tool_blocks_json=_serialize_trace_items(trace),
@@ -912,7 +945,7 @@ class LLMDispatchService(BaseService):
                     pass
             await _record_log(self.db, log_id=log_id,
                 latency_seconds=elapsed,
-                messages_json=json.dumps(_sanitize_for_json(messages)),
+                messages_json=_messages_log_json(messages),
                 status="failed",
                 error_message=f"Cancelled — {cancel_reason}" if is_cancel else str(exc),
             )

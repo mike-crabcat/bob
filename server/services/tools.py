@@ -67,6 +67,8 @@ class ImageInjection:
     """
     text: str
     data_url: str  # e.g. "data:image/jpeg;base64,..."
+    # Further images from the same call (an MCP tool may return several).
+    more_data_urls: tuple[str, ...] = ()
 
 
 @dataclass
