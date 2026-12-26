@@ -28,6 +28,8 @@ and replay, and folding all work unchanged.
 from __future__ import annotations
 
 import asyncio
+import base64
+import io
 import json
 import logging
 import os
@@ -41,7 +43,7 @@ from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any
 
-from server.services.tools import Tool
+from server.services.tools import ImageInjection, Tool
 
 logger = logging.getLogger(__name__)
 
@@ -152,6 +154,35 @@ def _truncate_output(text: str, cap: int) -> str:
     head, tail = cap * 3 // 4, cap // 4
     dropped = len(text) - head - tail
     return f"{text[:head]}…[truncated {dropped} chars]…{text[-tail:]}"
+
+
+# Pictures per tool result, and the longest side they are shrunk to — models
+# downscale beyond this anyway, and every tool round re-sends them.
+_MAX_IMAGES = 6
+_MAX_IMAGE_SIDE = 2048
+_IMAGE_MIMES = {"JPEG": "image/jpeg", "PNG": "image/png",
+                "WEBP": "image/webp", "GIF": "image/gif"}
+
+
+def _image_data_url(data: str) -> str:
+    """Base64 image from a tool → a data URL safe to put on the wire.
+
+    Decodes it for real: one unreadable image makes the provider reject the
+    whole request, not just the tool result. The MIME type comes from the
+    bytes, never the server's claim. Raises on anything unusable."""
+    from PIL import Image
+
+    raw = base64.b64decode(data, validate=True)
+    with Image.open(io.BytesIO(raw)) as img:
+        mime = _IMAGE_MIMES.get(img.format or "")
+        img.load()
+        if mime is None or max(img.size) > _MAX_IMAGE_SIDE:
+            small = img.convert("RGB")
+            small.thumbnail((_MAX_IMAGE_SIDE, _MAX_IMAGE_SIDE))
+            buf = io.BytesIO()
+            small.save(buf, format="JPEG", quality=85)
+            raw, mime = buf.getvalue(), "image/jpeg"
+    return f"data:{mime};base64,{base64.b64encode(raw).decode()}"
 
 
 _ENV_REF_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
@@ -511,7 +542,7 @@ class McpManager:
         return tools
 
     def _make_handler(self, server_name: str, tool_name: str):
-        async def handler(**kwargs: Any) -> str:
+        async def handler(**kwargs: Any) -> str | ImageInjection:
             try:
                 return await self.call_tool(server_name, tool_name, kwargs)
             except Exception as exc:
@@ -525,7 +556,7 @@ class McpManager:
     # ── execution ─────────────────────────────────────────────────────
 
     async def call_tool(self, server_name: str, tool_name: str,
-                        args: dict[str, Any]) -> str:
+                        args: dict[str, Any]) -> str | ImageInjection:
         from server.repositories.mcp import McpServerRepository
         row = await McpServerRepository(self.ctx.db).get_by_name(server_name)
         if row is None or not row["enabled"]:
@@ -541,26 +572,46 @@ class McpManager:
                            server_name, tool_name, timeout)
             return (f"Error: MCP tool {tool_name} ({server_name}) timed "
                     f"out after {timeout}s")
-        return self._flatten_result(result)
+        # Off the event loop: decoding a camera frame takes a while.
+        return await asyncio.to_thread(self._flatten_result, result)
 
-    def _flatten_result(self, result: Any) -> str:
+    def _flatten_result(self, result: Any) -> str | ImageInjection:
+        """Tool result → text, or text plus images when it carries any.
+        Each image leaves a numbered marker where it stood in the text, so
+        captions around it still point at the right one."""
         parts: list[str] = []
+        images: list[str] = []
         for block in getattr(result, "content", None) or []:
             text = getattr(block, "text", None)
             if text:
                 parts.append(text)
             elif getattr(block, "type", None) == "text":
                 parts.append(str(block))
+            elif getattr(block, "type", None) == "image":
+                if len(images) >= _MAX_IMAGES:
+                    parts.append(f"[image omitted: over {_MAX_IMAGES} per call]")
+                    continue
+                try:
+                    images.append(_image_data_url(block.data))
+                    parts.append(f"[image {len(images)}]")
+                except Exception as exc:
+                    logger.warning("mcp image unreadable: %s", type(exc).__name__)
+                    parts.append("[image omitted: could not be read]")
             else:
                 parts.append("[unsupported content block omitted]")
         structured = getattr(result, "structuredContent", None)
         if structured:
             parts.append(json.dumps(structured, default=str))
         text = "\n".join(p for p in parts if p)
-        if getattr(result, "isError", None):
+        # mcp 2.x snake_cases isError; 1.x used camelCase
+        if getattr(result, "is_error", None) or getattr(result, "isError", None):
             text = f"Error: {text or 'MCP tool returned an error'}"
-        return _truncate_output(text or "(empty result)",
+        text = _truncate_output(text or "(empty result)",
                                 self._settings().max_output_chars)
+        if not images:
+            return text
+        return ImageInjection(text=text, data_url=images[0],
+                              more_data_urls=tuple(images[1:]))
 
     # ── dashboard surface ─────────────────────────────────────────────
 

@@ -1453,7 +1453,7 @@ def _tool_result_messages(
         }]
 
     text = result.text
-    part: dict[str, Any] | None = None
+    parts: list[dict[str, Any]] = []
     if isinstance(result, VideoInjection):
         if video_supported and result.data_url:
             return [
@@ -1480,7 +1480,7 @@ def _tool_result_messages(
                         frame_url = ""
             if frame_url:
                 text = result.text + " (this model lacks native video input — first frame shown)"
-                part = {"type": "input_image", "image_url": frame_url}
+                parts = [{"type": "input_image", "image_url": frame_url}]
             else:
                 return [{
                     "type": "function_call_output",
@@ -1488,8 +1488,9 @@ def _tool_result_messages(
                     "output": (result.text + " — this model cannot watch video; extract "
                                "frames yourself (ffmpeg) and view them with read_image"),
                 }]
-    elif result.data_url:
-        part = {"type": "input_image", "image_url": result.data_url}
+    else:
+        parts = [{"type": "input_image", "image_url": url}
+                 for url in (result.data_url, *result.more_data_urls) if url]
 
     # Images ride the tool output itself (2026-09-30, probe-verified on
     # OpenAI-direct AND OpenRouter/GLM: function_call_output.output accepts
@@ -1497,8 +1498,8 @@ def _tool_result_messages(
     # that no mechanism folded — goal-room inspection turns ballooned to
     # 1.2M tokens. On this rail, tool-loop folding owns the aging.
     output: Any = text
-    if part is not None:
-        output = [{"type": "input_text", "text": text}, part]
+    if parts:
+        output = [{"type": "input_text", "text": text}, *parts]
     rows: list[dict[str, Any]] = [{
         "type": "function_call_output",
         "call_id": call_id,

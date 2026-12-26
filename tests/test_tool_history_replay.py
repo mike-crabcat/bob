@@ -13,12 +13,15 @@ from pathlib import Path
 import pytest
 
 from server.services.llm_dispatch import (
+    IMAGE_NOT_KEPT,
     LLMDispatchService,
     _build_tool_trace,
     _cap_item,
     _dispatch_tool_trace,
     _is_image_user_block,
     _ITEM_CAP,
+    _messages_log_json,
+    _serialize_trace_items,
 )
 from server.services.prompt_assembler import build_chat_messages
 from server.services.session_service import SessionService
@@ -98,6 +101,26 @@ def test_trace_strips_image_injection_user_block():
     assert trace is not None
     assert len(trace["items"]) == 2  # fc + fco only
     assert all(it.get("role") != "user" for it in trace["items"])
+
+
+def test_stored_copies_drop_tool_images_but_live_messages_keep_them():
+    """A camera picture must reach neither the replay trace nor the call log,
+    and must not cost the turn its whole trace."""
+    image = {"type": "input_image", "image_url": "data:image/jpeg;base64," + "A" * 200_000}
+    items = [
+        {"type": "function_call", "call_id": "c1", "name": "camera", "arguments": "{}"},
+        {"type": "function_call_output", "call_id": "c1", "output": [
+            {"type": "input_text", "text": "Driveway now"}, image]},
+    ]
+    trace = _build_tool_trace(items)
+    assert trace is not None
+    assert trace["items"][1]["output"] == [
+        {"type": "input_text", "text": "Driveway now"},
+        {"type": "input_text", "text": IMAGE_NOT_KEPT}]
+    assert _serialize_trace_items(trace) is not None
+    assert "→ Driveway now" in trace["summary"]
+    assert "base64" not in _messages_log_json(items)
+    assert items[1]["output"][1] is image
 
 
 def test_trace_caps_oversized_output():
