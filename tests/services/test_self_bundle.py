@@ -186,6 +186,28 @@ def test_render_persona_survives_stray_braces(tmp_path):
     assert platform.node() in rendered
 
 
+def test_render_persona_substitutes_own_email(tmp_path, monkeypatch):
+    """2026-12-26 Little Alex group: Bob refused to give out his own
+    address ("can't share the account email") because nothing in the
+    prompt said what it was or that it's public. The identity carries it,
+    and the untrusted-speaker redaction (owner profile only) leaves it."""
+    from server.services.persona import redact_owner_profile
+    root = _bundle(tmp_path, identity="- Email: {email}\n- WhatsApp: {whatsapp}\n")
+    monkeypatch.setenv("BOB_AGENTMAIL_DEFAULT_INBOX_ID", "bob-test@agentmail.to")
+    monkeypatch.setenv("BOB_WHATSAPP_BRIDGE_OWN_PHONE", "+61400000000")
+    rendered = render_persona(tmp_path / "workspace", bundle_root=root)
+    assert "- Email: bob-test@agentmail.to" in rendered
+    assert "- WhatsApp: +61400000000" in rendered
+    redacted = redact_owner_profile(rendered)
+    assert "bob-test@agentmail.to" in redacted and "+61400000000" in redacted
+
+    monkeypatch.delenv("BOB_AGENTMAIL_DEFAULT_INBOX_ID")
+    monkeypatch.delenv("BOB_WHATSAPP_BRIDGE_OWN_PHONE")
+    rendered = render_persona(tmp_path / "workspace", bundle_root=root)
+    assert "{email}" not in rendered and "(no inbox configured)" in rendered
+    assert "{whatsapp}" not in rendered and "(no number configured)" in rendered
+
+
 def test_render_persona_falls_back_to_the_repo_bundle(tmp_path):
     """Workspace missing the persona files entirely (heal not yet run):
     render still works from the bundle — this checkout has self/bob."""

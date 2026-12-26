@@ -15,6 +15,7 @@ read from the workspace (bundled boilerplate as fallback). The
 from __future__ import annotations
 
 import logging
+import os
 import platform
 import re
 from pathlib import Path
@@ -110,14 +111,19 @@ def render_persona(workspace_dir: Path | str | None = None,
     it's a skill-facing view bash can deface (see module docstring); it is
     only the fallback when the bundle itself is missing (a checkout
     without self/). ``bundle_root`` overrides the repo root (tests).
-    ``{host}`` is replaced by simple substitution — not str.format — so a
-    stray brace in a persona file can never crash rendering."""
+    ``{host}``, ``{email}`` (the instance's own AgentMail inbox) and
+    ``{whatsapp}`` (its own WhatsApp number) are replaced by simple substitution — not str.format — so a stray brace in
+    a persona file can never crash rendering."""
     workspace = (Path(workspace_dir).expanduser() if workspace_dir
                  else Path("~/workspace").expanduser())
     bundle = _bundle_base(persona, bundle_root)
     view = workspace / "self" / persona
-    identity = _read(bundle / "identity.md", view / "identity.md").replace(
-        "{host}", platform.node() or "unknown-host")
+    identity = (_read(bundle / "identity.md", view / "identity.md")
+                .replace("{host}", platform.node() or "unknown-host")
+                .replace("{email}", os.getenv("BOB_AGENTMAIL_DEFAULT_INBOX_ID", "").strip()
+                         or "(no inbox configured)")
+                .replace("{whatsapp}", os.getenv("BOB_WHATSAPP_BRIDGE_OWN_PHONE", "").strip()
+                         or "(no number configured)"))
     return (
         f"{_SOUL_HEADER}\n\n{_read(bundle / 'soul.md', view / 'soul.md')}\n\n"
         f"{_IDENTITY_HEADER}\n\n{identity}\n\n"
